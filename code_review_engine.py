@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 SKIP_DIRS = frozenset(
     {"node_modules", "vendor", ".git", "__pycache__", "venv", ".venv", "dist", "build", "target"}
@@ -208,6 +210,41 @@ def resolve_source(arg: str, tmp: Path) -> Path:
     if path.exists():
         raise InputError(f"not a folder or .zip archive: {arg}")
     raise InputError(f"path not found: {arg}")
+
+
+ALLOWED_GIT_SCHEMES = ("https", "ssh", "file")
+_SCP_STYLE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:")  # git@github.com:org/repo.git
+_USERINFO = re.compile(r"(://)[^/@\s]+@")  # the user:password part of a URL
+
+
+def redact(text: str) -> str:
+    """Hide user:password in URLs, so credentials never reach a message or log."""
+    return _USERINFO.sub(r"\1***@", text)
+
+
+def is_git_url(arg: str) -> bool:
+    """True if arg should take the Git path. Call it after the local path checks."""
+    return "://" in arg or "::" in arg or bool(_SCP_STYLE.match(arg))
+
+
+def validate_git_url(url: str) -> str:
+    """Return url if its transport is allowed, otherwise raise InputError.
+
+    An allowlist: only https, ssh and file, plus scp-style user@host:path, pass.
+    The explicit '::' check is a backstop, because Git reads 'name::' as a
+    remote-helper call even when the name looks like a normal scheme.
+    """
+    shown = redact(url)
+    if url.startswith("-"):
+        raise InputError(f"not a valid Git URL: {shown}")
+    if "::" in url:
+        raise InputError(f"remote-helper syntax (::) is not allowed: {shown}")
+    if _SCP_STYLE.match(url):
+        return url
+    scheme = urlsplit(url).scheme.lower()
+    if scheme not in ALLOWED_GIT_SCHEMES:
+        raise InputError(f"unsupported Git URL scheme '{scheme or '?'}': {shown}")
+    return url
 
 
 def main(argv: list[str] | None = None) -> int:
