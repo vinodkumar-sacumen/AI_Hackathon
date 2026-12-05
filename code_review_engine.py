@@ -482,6 +482,152 @@ def chunk_repo(scan: ScanResult) -> tuple[list[Chunk], list[str]]:
     return chunks, failures
 
 
+_CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+_IMPORT = re.compile(r"^\s*(?:import\b|from\s+\S+\s+import\b|#include\b|using\b|require\b|use\b)")
+CONTEXT_BUDGET = 6000  # characters of context per chunk, roughly 1,500 tokens
+MAX_CALLEES = 3
+MAX_CALLERS = 2
+MAX_DEFINITIONS = 3  # a name defined more often than this is too ambiguous to link
+CALLEE_LINES = 10  # a linked definition is shown as its signature and first lines
+
+
+@dataclass(frozen=True)
+class ContextItem:
+    rel: str
+    start: int
+    end: int
+    label: str  # where it came from, e.g. "app/db.py:6-7 (defines connect())"
+    text: str
+
+
+@dataclass
+class LinkIndex:
+    index: Index
+    callers: dict[str, list[Chunk]]  # name -> chunks that call it
+    imports: dict[str, list[ContextItem]]  # file -> its import lines
+
+
+def called_names(text: str) -> list[str]:
+    """Names followed by '(' in text, each once, in order of first appearance."""
+    names: list[str] = []
+    for match in _CALL.finditer(text):
+        if match.group(1) not in names:
+            names.append(match.group(1))
+    return names
+
+
+def _overlaps(item: ContextItem, chunk: Chunk) -> bool:
+    """True if the item is (part of) the chunk under review: never send a chunk to itself."""
+    return item.rel == chunk.rel and item.start <= chunk.end and chunk.start <= item.end
+
+
+def _head(chunk: Chunk) -> str:
+    return "\n".join(chunk.text.splitlines()[:CALLEE_LINES])
+
+
+def _first_per_definition(chunks: list[Chunk]) -> list[Chunk]:
+    """One chunk per definition: the windows of a long function count as one."""
+    best: dict[tuple[str, str], Chunk] = {}
+    for c in chunks:
+        key = (c.rel, c.symbol)
+        if key not in best or c.start < best[key].start:
+            best[key] = c
+    return sorted(best.values(), key=lambda c: (c.rel, c.start))
+
+
+def _definition_count(index: Index, name: str) -> int:
+    chunks = [index.chunks[cid] for cid in index.symbols.get(name, [])]
+    return len({(c.rel, c.symbol) for c in chunks})
+
+
+def _import_items(chunks: list[Chunk]) -> dict[str, list[ContextItem]]:
+    items: dict[str, list[ContextItem]] = {}
+    for c in chunks:
+        if c.symbol != "module":
+            continue
+        lines = c.text.splitlines()
+        hits = [i for i, line in enumerate(lines) if _IMPORT.match(line)]
+        if not hits:
+            continue
+        first, last = c.start + hits[0], c.start + hits[-1]
+        text = "\n".join(lines[hits[0] : hits[-1] + 1])
+        label = f"{c.rel}:{first}-{last} (file imports)"
+        items.setdefault(c.rel, []).append(ContextItem(c.rel, first, last, label, text))
+    return items
+
+
+def callers_by_name(chunks: list[Chunk]) -> dict[str, list[Chunk]]:
+    callers: dict[str, list[Chunk]] = {}
+    for c in chunks:
+        for name in called_names(c.text):
+            callers.setdefault(name, []).append(c)
+    return callers
+
+
+def build_links(index: Index) -> LinkIndex:
+    chunks = list(index.chunks.values())
+    return LinkIndex(index, callers_by_name(chunks), _import_items(chunks))
+
+
+def _callee_items(chunk: Chunk, index: Index) -> list[ContextItem]:
+    """Definitions of the functions this chunk calls, when the name is not ambiguous."""
+    items: list[ContextItem] = []
+    seen: set[tuple[str, int, int]] = set()
+    for name in called_names(chunk.text):
+        defs = _definition_count(index, name)
+        if defs == 0 or defs > MAX_DEFINITIONS:
+            continue
+        targets = _first_per_definition([index.chunks[cid] for cid in index.symbols[name]])
+        for target in targets:
+            key = (target.rel, target.start, target.end)
+            label = f"{target.rel}:{target.start}-{target.end} (defines {name}())"
+            item = ContextItem(target.rel, target.start, target.end, label, _head(target))
+            if key in seen or _overlaps(item, chunk):
+                continue
+            seen.add(key)
+            items.append(item)
+    return items[:MAX_CALLEES]
+
+
+def _caller_items(chunk: Chunk, links: LinkIndex) -> list[ContextItem]:
+    """Chunks that call this chunk's function, when its name is not ambiguous."""
+    if chunk.symbol in _STRUCTURAL:
+        return []
+    bare = chunk.symbol.rsplit(".", 1)[-1]
+    defs = _definition_count(links.index, bare)
+    if defs == 0 or defs > MAX_DEFINITIONS:
+        return []
+    items: list[ContextItem] = []
+    for caller in _first_per_definition(links.callers.get(bare, [])):
+        label = f"{caller.rel}:{caller.start}-{caller.end} (calls {bare}())"
+        item = ContextItem(caller.rel, caller.start, caller.end, label, _head(caller))
+        if not _overlaps(item, chunk):
+            items.append(item)
+    return items[:MAX_CALLERS]
+
+
+def build_context(
+    chunk: Chunk, links: LinkIndex, budget: int = CONTEXT_BUDGET
+) -> list[ContextItem]:
+    """Labelled context for one chunk, in priority order, within the character budget.
+
+    Priority: the file's imports, then the definitions it calls, then its callers.
+    An item that does not fit is skipped, and smaller items after it can still fit.
+    """
+    candidates = [
+        *(i for i in links.imports.get(chunk.rel, []) if not _overlaps(i, chunk)),
+        *_callee_items(chunk, links.index),
+        *_caller_items(chunk, links),
+    ]
+    chosen: list[ContextItem] = []
+    used = 0
+    for item in candidates:
+        if used + len(item.text) <= budget:
+            chosen.append(item)
+            used += len(item.text)
+    return chosen
+
+
 ALLOWED_GIT_SCHEMES = ("https", "ssh", "file")
 _SCP_STYLE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:")  # git@github.com:org/repo.git
 _USERINFO = re.compile(r"(://)[^/@\s]+@")  # the user:password part of a URL
