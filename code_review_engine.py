@@ -8,7 +8,9 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -23,6 +25,7 @@ SKIP_DIRS = frozenset(
 SKIP_SUFFIXES = (".min.js", ".min.css")
 DEFAULT_MAX_BYTES = 200_000
 MAX_EXTRACT_BYTES = 500 * 1024 * 1024  # total uncompressed size allowed from one zip
+CLONE_TIMEOUT_S = 300  # seconds before a clone is abandoned
 LANGUAGE_BY_EXT: dict[str, str] = {
     ".py": "Python",
     ".js": "JavaScript",
@@ -207,6 +210,10 @@ def resolve_source(arg: str, tmp: Path) -> Path:
         dest.mkdir()
         extract_zip(path, dest)
         return dest
+    if is_git_url(arg):  # after the local checks, so a local path is never read as a URL
+        dest = tmp / "repo"  # git creates this folder itself, so it must not exist yet
+        clone_repo(arg, dest)
+        return dest
     if path.exists():
         raise InputError(f"not a folder or .zip archive: {arg}")
     raise InputError(f"path not found: {arg}")
@@ -245,6 +252,34 @@ def validate_git_url(url: str) -> str:
     if scheme not in ALLOWED_GIT_SCHEMES:
         raise InputError(f"unsupported Git URL scheme '{scheme or '?'}': {shown}")
     return url
+
+
+def clone_repo(url: str, dest: Path) -> None:
+    """Shallow-clone a validated URL into dest, which must not exist yet.
+
+    No shell, no password prompts, Git's own protocol allowlist, and a time limit.
+    Error messages show the URL only after redaction.
+    """
+    validate_git_url(url)
+    if shutil.which("git") is None:
+        raise InputError("git is required for Git URLs; install it or pass a folder or zip")
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file:https:ssh"}
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")  # fail instead of prompting
+    cmd = ["git", "clone", "--quiet", "--depth", "1", "--single-branch", "--no-tags"]
+    cmd += ["--", url, str(dest)]
+    try:
+        # S603 is safe here: the URL passed validate_git_url, there is no shell, and cmd is a list.
+        done = subprocess.run(  # noqa: S603
+            cmd, capture_output=True, text=True, env=env, timeout=CLONE_TIMEOUT_S, check=False
+        )
+    except subprocess.TimeoutExpired as err:
+        raise InputError(f"clone timed out after {CLONE_TIMEOUT_S} s: {redact(url)}") from err
+    if done.returncode != 0:
+        lines = [line for line in done.stderr.splitlines() if line.strip()]
+        problem = next((ln for ln in lines if ln.startswith(("fatal:", "error:"))), None)
+        if problem is None:
+            problem = lines[-1] if lines else "unknown error"
+        raise InputError(f"could not clone {redact(url)}: {redact(problem)}")
 
 
 def main(argv: list[str] | None = None) -> int:
