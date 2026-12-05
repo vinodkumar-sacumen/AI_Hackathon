@@ -49,7 +49,7 @@ def test_callee_in_another_file_and_the_file_imports_are_context(tmp_path):
 def test_callers_are_context_for_a_helper(tmp_path):
     links, index = links_for(tmp_path, HELPER_FILES)
     ctx = build_context(find(index, "helpers.py", "helper"), links)
-    assert labels(ctx) == ["app.py:3-4 (calls helper())"]
+    assert labels(ctx) == ["app.py:4 (calls helper())"]  # the call is on line 4
 
 
 def test_a_chunk_never_lists_itself(tmp_path):
@@ -61,7 +61,8 @@ def test_an_ambiguous_name_is_not_linked(tmp_path):
     files = {f"{name}.py": "def run():\n    pass\n" for name in "abcd"}
     files["e.py"] = "def go():\n    run()\n"
     links, index = links_for(tmp_path, files)
-    assert build_context(find(index, "e.py", "go"), links) == []
+    ctx = build_context(find(index, "e.py", "go"), links)
+    assert not any("defines run()" in label for label in labels(ctx))  # no callee link
 
 
 def test_over_budget_items_are_dropped_and_smaller_ones_kept(tmp_path):
@@ -114,4 +115,6 @@ def test_a_chunk_with_no_links_gets_no_context(tmp_path):
 def test_context_is_deterministic(tmp_path):
     links, index = links_for(tmp_path, HELPER_FILES)
     chunk = find(index, "app.py", "run")
-    assert build_context(chunk, links) == build_context(chunk, links)
+    first = build_context(chunk, links)
+    second = build_context(chunk, links)
+    assert first == second

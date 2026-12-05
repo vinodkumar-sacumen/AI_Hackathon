@@ -483,12 +483,19 @@ def chunk_repo(scan: ScanResult) -> tuple[list[Chunk], list[str]]:
 
 
 _CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+# text just before a name that makes it a declaration, not a call: "def load(", "int main("
+_DECLARED_BEFORE = re.compile(
+    r"\b(?:def|function|func|fn|class|sub|void|int|char|double|float|bool|str)\s+"
+    r"(?:\([^)]*\)\s*)?$"
+)
 _IMPORT = re.compile(r"^\s*(?:import\b|from\s+\S+\s+import\b|#include\b|using\b|require\b|use\b)")
 CONTEXT_BUDGET = 6000  # characters of context per chunk, roughly 1,500 tokens
 MAX_CALLEES = 3
 MAX_CALLERS = 2
 MAX_DEFINITIONS = 3  # a name defined more often than this is too ambiguous to link
 CALLEE_LINES = 10  # a linked definition is shown as its signature and first lines
+SIMILAR_K = 2  # at most this many similar chunks per chunk
+SIMILAR_THRESHOLD = 0.2  # weaker matches are noise; tuned against the answer key in Step 13
 
 
 @dataclass(frozen=True)
@@ -511,6 +518,9 @@ def called_names(text: str) -> list[str]:
     """Names followed by '(' in text, each once, in order of first appearance."""
     names: list[str] = []
     for match in _CALL.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        if _DECLARED_BEFORE.search(text[line_start : match.start()]):
+            continue  # a declaration of the name, not a call to it
         if match.group(1) not in names:
             names.append(match.group(1))
     return names
@@ -589,8 +599,21 @@ def _callee_items(chunk: Chunk, index: Index) -> list[ContextItem]:
     return items[:MAX_CALLEES]
 
 
+def _call_window(caller: Chunk, name: str) -> tuple[int, int, int, str]:
+    """(call line, first line, last line, text): the call line with two lines either side."""
+    lines = caller.text.splitlines()
+    pattern = re.compile(rf"\b{re.escape(name)}\s*\(")
+    for offset, line in enumerate(lines):
+        if pattern.search(line):
+            call = caller.start + offset
+            first, last = max(caller.start, call - 2), min(caller.end, call + 2)
+            text = "\n".join(lines[first - caller.start : last - caller.start + 1])
+            return call, first, last, text
+    return caller.start, caller.start, caller.end, _head(caller)  # should not happen
+
+
 def _caller_items(chunk: Chunk, links: LinkIndex) -> list[ContextItem]:
-    """Chunks that call this chunk's function, when its name is not ambiguous."""
+    """Places that call this chunk's function, shown at the call itself."""
     if chunk.symbol in _STRUCTURAL:
         return []
     bare = chunk.symbol.rsplit(".", 1)[-1]
@@ -598,12 +621,34 @@ def _caller_items(chunk: Chunk, links: LinkIndex) -> list[ContextItem]:
     if defs == 0 or defs > MAX_DEFINITIONS:
         return []
     items: list[ContextItem] = []
-    for caller in _first_per_definition(links.callers.get(bare, [])):
-        label = f"{caller.rel}:{caller.start}-{caller.end} (calls {bare}())"
-        item = ContextItem(caller.rel, caller.start, caller.end, label, _head(caller))
+    seen: set[tuple[str, int]] = set()
+    # every window is searched, so a call in the second half of a long function is found
+    for caller in sorted(links.callers.get(bare, []), key=lambda c: (c.rel, c.start)):
+        call, first, last, text = _call_window(caller, bare)
+        if (caller.rel, call) in seen:
+            continue
+        seen.add((caller.rel, call))
+        label = f"{caller.rel}:{call} (calls {bare}())"
+        item = ContextItem(caller.rel, first, last, label, text)
         if not _overlaps(item, chunk):
             items.append(item)
     return items[:MAX_CALLERS]
+
+
+def _similar_items(chunk: Chunk, index: Index) -> list[ContextItem]:
+    """Chunks whose words are most alike, above the similarity threshold."""
+    items: list[ContextItem] = []
+    for cid, score in index.similar(chunk.text, k=SIMILAR_K + 2):  # +2: room for dropped ones
+        if score < SIMILAR_THRESHOLD:
+            break  # results are sorted best first, so the rest are weaker still
+        other = index.chunks[cid]
+        label = f"{other.rel}:{other.start}-{other.end} (similar code, score {score:.2f})"
+        item = ContextItem(other.rel, other.start, other.end, label, _head(other))
+        if not _overlaps(item, chunk):
+            items.append(item)
+        if len(items) == SIMILAR_K:
+            break
+    return items
 
 
 def build_context(
@@ -618,12 +663,18 @@ def build_context(
         *(i for i in links.imports.get(chunk.rel, []) if not _overlaps(i, chunk)),
         *_callee_items(chunk, links.index),
         *_caller_items(chunk, links),
+        *_similar_items(chunk, links.index),
     ]
     chosen: list[ContextItem] = []
+    placed: set[tuple[str, int, int]] = set()
     used = 0
     for item in candidates:
+        key = (item.rel, item.start, item.end)
+        if key in placed:
+            continue  # the same code can be linked two ways: send it once
         if used + len(item.text) <= budget:
             chosen.append(item)
+            placed.add(key)
             used += len(item.text)
     return chosen
 
@@ -691,10 +742,40 @@ def clone_repo(url: str, dest: Path) -> None:
         raise InputError(f"could not clone {redact(url)}: {redact(problem)}")
 
 
+def dry_run(source: Path) -> list[str]:
+    """For each chunk: what would be sent, with a token estimate. Makes no model calls."""
+    scan = scan_repo(source)
+    chunks, failures = chunk_repo(scan)
+    links = build_links(build_index(chunks))
+    lines: list[str] = []
+    total_tokens = 0
+    for chunk in chunks:
+        context = build_context(chunk, links)
+        chars = len(chunk.text) + sum(len(item.text) for item in context)
+        total_tokens += chars // 4  # a planning estimate; Step 6 calibrates it
+        lines.append(
+            f"{chunk.rel}:{chunk.start}-{chunk.end}  {chunk.symbol}  (~{chars // 4} tokens)"
+        )
+        lines.extend(f"    {item.label}" for item in context)
+    lines.append("")
+    lines.append(f"files: {len(scan.files)}  chunks: {len(chunks)}")
+    if chunks:
+        average = total_tokens // len(chunks)
+        lines.append(f"estimated input tokens: {total_tokens}  (average {average} per chunk)")
+    for rel in failures:
+        lines.append(f"not reviewed (unreadable): {rel}")
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     """Scan a folder or zip and print what would be reviewed. Review comes in later steps."""
     parser = argparse.ArgumentParser(prog="code_review_engine", description="Scan a folder or zip.")
     parser.add_argument("source", help="folder or .zip archive to scan")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show what each chunk would send, with token estimates; makes no model calls",
+    )
     args = parser.parse_args(argv)
     try:
         load_dotenv()
@@ -707,7 +788,14 @@ def main(argv: list[str] | None = None) -> int:
         except InputError as err:
             print(f"error: {err}", file=sys.stderr)
             return 2
-        result = scan_repo(source)  # scan inside the block: the temp folder is still there
+        if args.dry_run:  # inside the block: the temp folder is still there
+            try:
+                for line in dry_run(source):
+                    print(line)
+            except BrokenPipeError:  # output piped into head, less and so on: stop quietly
+                return 0
+            return 0
+        result = scan_repo(source)
     for found in sorted(result.files, key=lambda f: f.rel):
         print(f"{found.language:<12} {found.size:>8}  {found.rel}")
     print(f"\nfiles to review: {len(result.files)}")

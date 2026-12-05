@@ -22,9 +22,12 @@ cp .env.example .env    # then add the key for the provider you use
 ```bash
 python3 code_review_engine.py ./my-repo      # a folder
 python3 code_review_engine.py ./repo.zip     # a zip archive
+python3 code_review_engine.py ./repo --dry-run   # what each chunk would send, with token estimates
 ```
 
-For now this only lists the files that would be reviewed and what was skipped, and why.
+Without `--dry-run` this lists the files that would be reviewed and what was skipped, and why.
+`--dry-run` makes no model calls: for each chunk it shows the context that would be sent
+(imports, called functions, callers, similar code) and an estimated token count.
 Exit codes: `0` success, `2` bad input (one-line message on stderr). The review itself comes in later steps.
 
 ## Checks
