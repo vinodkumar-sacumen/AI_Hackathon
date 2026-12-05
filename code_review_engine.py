@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import hashlib
 import json
 import math
 import os
@@ -903,17 +905,87 @@ def retry_delay(attempt: int, retry_after: float | None, jitter: float) -> float
 class Usage:
     """Totals for one run: how many calls succeeded, tokens used, retries and failures."""
 
-    calls: int = 0  # successful calls only
+    calls: int = 0  # successful calls to the model only
     input_tokens: int = 0
     output_tokens: int = 0
     retries: int = 0
     failures: int = 0  # calls that gave up after the last attempt or on a permanent error
+    cache_hits: int = 0  # replies served from the cache: no call, no tokens
 
     def add(self, result: Completion) -> Completion:
         self.calls += 1
         self.input_tokens += result.input_tokens
         self.output_tokens += result.output_tokens
         return result
+
+
+def cache_dir(env: Mapping[str, str]) -> Path:
+    """Where replies are kept: the user's cache folder, never inside a reviewed repo."""
+    base = env.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "cra"
+
+
+class ReplyCache:
+    """Stores model replies by a hash of everything that shapes them. Never the API key."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+
+    @staticmethod
+    def key(config: ModelConfig, system: str, user: str) -> str:
+        # api_key and timeout are left out on purpose: neither changes the reply.
+        params = {
+            "provider": config.provider,
+            "model": config.model,
+            "base_url": config.base_url,
+            "temperature": config.temperature,
+            "max_tokens": config.max_tokens,
+            "top_p": config.top_p,
+            "top_k": config.top_k,
+            "system": system,
+            "user": user,
+        }
+        return hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
+
+    def get(self, key: str) -> Completion | None:
+        """A stored reply, or None. A missing or corrupt file is simply a miss."""
+        try:
+            data = json.loads((self.directory / f"{key}.json").read_text(encoding="utf-8"))
+            return Completion(
+                str(data["text"]), int(data["input_tokens"]), int(data["output_tokens"])
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def put(self, key: str, result: Completion) -> None:
+        """Store a reply atomically. A failed write is ignored: the cache is an optimisation."""
+        payload = json.dumps(
+            {
+                "text": result.text,
+                "input_tokens": result.input_tokens,
+                "output_tokens": result.output_tokens,
+            }
+        )
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(self.directory, 0o700)
+            fd, tmp = tempfile.mkstemp(dir=self.directory, suffix=".tmp")  # mode 0600
+        except OSError:
+            return
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(tmp, self.directory / f"{key}.json")
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+
+def open_cache(env: Mapping[str, str]) -> ReplyCache | None:
+    """The reply cache for this run, or None when CRA_CACHE=0 turns it off."""
+    if env.get("CRA_CACHE", "1") == "0":
+        return None
+    return ReplyCache(cache_dir(env))
 
 
 def complete_with_retries(
@@ -925,17 +997,36 @@ def complete_with_retries(
     attempts: int = MAX_ATTEMPTS,
     sleep: Callable[[float], None] = time.sleep,
     jitter: Callable[[], float] = random.random,
+    cache: ReplyCache | None = None,
 ) -> Completion:
-    """Call the model, retrying only transient failures; record every call in usage."""
+    """Call the model, retrying only transient failures; record every call in usage.
+
+    Only replies at temperature 0 are cached: a sampled reply is one random draw, and
+    caching it would hide the variation the user asked for.
+    """
+    key = (
+        ReplyCache.key(config, system, user)
+        if cache is not None and config.temperature == 0
+        else None
+    )
+    if cache is not None and key is not None:
+        hit = cache.get(key)
+        if hit is not None:
+            usage.cache_hits += 1
+            return hit
     for attempt in range(1, attempts + 1):
         try:
-            return usage.add(complete(config, system, user))
+            result = usage.add(complete(config, system, user))
         except ProviderError as err:
             if not err.transient or attempt == attempts:
                 usage.failures += 1
                 raise
             usage.retries += 1
             sleep(retry_delay(attempt, err.retry_after, jitter()))
+            continue
+        if cache is not None and key is not None:
+            cache.put(key, result)
+        return result
     raise AssertionError("unreachable: the loop returns or raises")  # pragma: no cover
 
 

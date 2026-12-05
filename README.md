@@ -96,6 +96,7 @@ cannot drift silently when a provider changes its default.
 | `OPENAI_API_KEY` | key for `openai` |
 | `OPENROUTER_API_KEY` | key for `openrouter` |
 | `CRA_API_KEY` | optional key for an `openai-compatible` server (many local servers need none) |
+| `CRA_CACHE` | set to `0` to turn the reply cache off (on by default) |
 
 Keys are read only from the environment, never from command-line flags, so they stay out of
 shell history and the process list. A key never appears in an error message, a repr, or a report.
@@ -151,12 +152,14 @@ requires. The sections, in order:
   credential helper rather than a token in the URL.
 - **Clones run your own Git filters** (for example Git LFS) during checkout. A cloned repo
   cannot add filters, but any filter already in your Git configuration will run.
-- **Nothing is cached or saved.** The index is rebuilt on every run.
+- **Only model replies are cached**, in `~/.cache/cra` (or `$XDG_CACHE_HOME/cra`), never inside
+  a reviewed repo. Only temperature-0 replies are kept, and the key covers the provider, model,
+  base URL, settings and both prompts, never the API key. The index is rebuilt on every run.
 
 ## Checks
 
 ```bash
-pytest -q                               # 129 tests; no network, no API key (a local stub stands in for the model)
+pytest -q                               # 140 tests; no network, no API key (a local stub stands in for the model)
 ruff check . && ruff format --check .
 mypy code_review_engine.py
 ```
@@ -177,7 +180,7 @@ formats against a stub server.
 | 2 Retrieval | context: imports, callees, callers, similar code, dry run | done |
 | 3 Review | model client: configuration and two request formats | done |
 | 3 Review | retries with backoff, Retry-After, usage counting | done |
-| 3 Review | response cache | next |
+| 3 Review | response cache | done |
 | 3 Review | Stage 1 detection with JSON output | planned |
 | 3 Review | evidence gate, Stage 2 validation, status rules | planned |
 | 3 Review | agent tools loop (read-only, 5-call cap) | planned |
