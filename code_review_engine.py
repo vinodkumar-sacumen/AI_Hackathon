@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import math
 import os
 import re
@@ -15,10 +16,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 import zipfile
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 SKIP_DIRS = frozenset(
@@ -677,6 +682,172 @@ def build_context(
             placed.add(key)
             used += len(item.text)
     return chosen
+
+
+PROVIDERS = ("anthropic", "openai", "openrouter", "openai-compatible")
+DEFAULT_BASE_URLS = {
+    "anthropic": "https://api.anthropic.com",
+    "openai": "https://api.openai.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+}
+KEY_ENV = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+}
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    provider: str
+    model: str  # always named explicitly: a default could change under us
+    base_url: str
+    api_key: str | None = field(default=None, repr=False)  # never in a repr or a log
+    temperature: float = 0.0  # 0: the most likely word each time
+    max_tokens: int = 1024  # cap on the reply; a cut-off reply is invalid JSON
+    timeout: float = 60.0
+    top_p: float | None = None  # left unset: one sampling knob keeps behaviour easy to reason about
+    top_k: int | None = None
+
+
+@dataclass(frozen=True)
+class Completion:
+    text: str
+    input_tokens: int
+    output_tokens: int
+
+
+class ProviderError(Exception):
+    """A failed call. status is the HTTP status, or None for network and format errors."""
+
+    def __init__(self, status: int | None, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def load_config(
+    env: Mapping[str, str],
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+) -> ModelConfig:
+    """Resolve settings: an explicit argument first, then the environment (and .env)."""
+    provider = provider or env.get("CRA_PROVIDER")
+    if not provider:
+        raise InputError("no provider: set CRA_PROVIDER")
+    if provider not in PROVIDERS:
+        raise InputError(f"unknown provider '{provider}': choose from {', '.join(PROVIDERS)}")
+    model = model or env.get("CRA_MODEL")
+    if not model:
+        raise InputError("no model: set CRA_MODEL (models are named, never defaulted)")
+    url = base_url or env.get("CRA_BASE_URL") or DEFAULT_BASE_URLS.get(provider)
+    if not url:
+        raise InputError("openai-compatible needs a base URL: set CRA_BASE_URL")
+    key_name = KEY_ENV.get(provider, "CRA_API_KEY")  # local servers may need no key
+    key = env.get(key_name) or None
+    if provider in KEY_ENV and key is None:
+        raise InputError(f"missing API key: set {key_name}")
+    return ModelConfig(provider, model, url.rstrip("/"), key)
+
+
+def _describe(status: int, body: str, secret: str | None) -> str:
+    if status in (401, 403):
+        return f"authentication failed (HTTP {status}): check the API key"
+    text = body[:200]
+    if secret:
+        text = text.replace(secret, "***")
+    return f"HTTP {status}: {text}"
+
+
+def _post(
+    url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float, secret: str | None
+) -> dict[str, Any]:
+    # The URL comes from the user's own config (a provider or a local server), not from the repo.
+    request = urllib.request.Request(  # noqa: S310
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", **headers},
+        method="POST",
+    )
+    try:
+        # The URL comes from the user's own config (a provider or a local server).
+        with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", "replace")
+        raise ProviderError(err.code, _describe(err.code, body, secret)) from None
+    except OSError as err:  # URLError and timeouts are both OSError
+        reason = str(getattr(err, "reason", err))
+        if secret:
+            reason = reason.replace(secret, "***")
+        raise ProviderError(None, f"network error: {reason}") from None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ProviderError(None, "provider reply was not JSON") from None
+    if not isinstance(data, dict):
+        raise ProviderError(None, "provider reply had an unexpected shape")
+    return data
+
+
+def _anthropic(config: ModelConfig, system: str, user: str) -> Completion:
+    payload: dict[str, Any] = {
+        "model": config.model,
+        "max_tokens": config.max_tokens,
+        "temperature": config.temperature,
+        "system": system,  # the rules: fixed for every chunk
+        "messages": [{"role": "user", "content": user}],  # the code: never in the system part
+    }
+    if config.top_p is not None:
+        payload["top_p"] = config.top_p
+    if config.top_k is not None:
+        payload["top_k"] = config.top_k
+    headers = {"x-api-key": config.api_key or "", "anthropic-version": "2023-06-01"}
+    data = _post(f"{config.base_url}/v1/messages", headers, payload, config.timeout, config.api_key)
+    try:
+        text = "".join(b["text"] for b in data["content"] if b.get("type") == "text")
+        usage = data.get("usage", {})
+        return Completion(
+            text, int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0))
+        )
+    except (KeyError, TypeError, ValueError) as err:
+        raise ProviderError(None, "provider reply had an unexpected shape") from err
+
+
+def _openai(config: ModelConfig, system: str, user: str) -> Completion:
+    payload: dict[str, Any] = {
+        "model": config.model,
+        "max_tokens": config.max_tokens,
+        "temperature": config.temperature,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+    }
+    if config.top_p is not None:
+        payload["top_p"] = config.top_p
+    headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
+    data = _post(
+        f"{config.base_url}/chat/completions", headers, payload, config.timeout, config.api_key
+    )
+    try:
+        text = data["choices"][0]["message"]["content"]
+        usage = data.get("usage", {})
+        if not isinstance(text, str):
+            raise TypeError("content is not text")
+        return Completion(
+            text, int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
+        )
+    except (KeyError, IndexError, TypeError, ValueError) as err:
+        raise ProviderError(None, "provider reply had an unexpected shape") from err
+
+
+def complete(config: ModelConfig, system: str, user: str) -> Completion:
+    """Send one system prompt and one user prompt; return the reply and token counts."""
+    if config.provider == "anthropic":
+        return _anthropic(config, system, user)
+    return _openai(config, system, user)
 
 
 ALLOWED_GIT_SCHEMES = ("https", "ssh", "file")
