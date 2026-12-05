@@ -5,8 +5,12 @@ Standard library only. See CLAUDE.md for rules and README.md for usage.
 
 from __future__ import annotations
 
+import argparse
 import os
+import stat
 import sys
+import tempfile
+import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +20,7 @@ SKIP_DIRS = frozenset(
 )
 SKIP_SUFFIXES = (".min.js", ".min.css")
 DEFAULT_MAX_BYTES = 200_000
+MAX_EXTRACT_BYTES = 500 * 1024 * 1024  # total uncompressed size allowed from one zip
 LANGUAGE_BY_EXT: dict[str, str] = {
     ".py": "Python",
     ".js": "JavaScript",
@@ -150,9 +155,83 @@ def load_dotenv(path: str | Path = ".env") -> list[str]:
     return loaded
 
 
+class InputError(Exception):
+    """A problem with what the user passed in: printed as one line, exit 2."""
+
+
+def extract_zip(archive: Path, dest: Path, max_bytes: int = MAX_EXTRACT_BYTES) -> None:
+    """Extract archive into dest, or extract nothing.
+
+    Zip member names are untrusted. Every member is checked before any file is
+    written, so a bad archive leaves no partial output. Absolute names, '..' parts
+    (anything resolving outside dest) and symlinks are refused.
+    """
+    base = dest.resolve()
+    try:
+        zf = zipfile.ZipFile(archive)
+    except zipfile.BadZipFile as err:
+        raise InputError(f"not a valid zip archive: {archive.name}") from err
+    with zf:
+        members: list[tuple[zipfile.ZipInfo, Path]] = []
+        for member in zf.infolist():
+            if stat.S_ISLNK(member.external_attr >> 16):
+                raise InputError(f"archive contains a symlink: {member.filename}")
+            target = (base / member.filename).resolve()
+            if not target.is_relative_to(base):
+                raise InputError(f"archive member escapes the destination: {member.filename}")
+            members.append((member, target))
+
+        written = 0  # counts real bytes, because the size in the zip header can lie
+        for member, target in members:
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(member) as src, target.open("wb") as dst:
+                while chunk := src.read(65536):
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise InputError(f"archive expands to more than {max_bytes} bytes")
+                    dst.write(chunk)
+
+
+def resolve_source(arg: str, tmp: Path) -> Path:
+    """Return a local folder to scan: the folder itself, or the extracted zip."""
+    path = Path(arg)
+    if path.is_dir():
+        return path
+    if path.is_file() and path.suffix.lower() == ".zip":
+        dest = tmp / "repo"
+        dest.mkdir()
+        extract_zip(path, dest)
+        return dest
+    if path.exists():
+        raise InputError(f"not a folder or .zip archive: {arg}")
+    raise InputError(f"path not found: {arg}")
+
+
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point. The review pipeline is added in later steps."""
-    load_dotenv()
+    """Scan a folder or zip and print what would be reviewed. Review comes in later steps."""
+    parser = argparse.ArgumentParser(prog="code_review_engine", description="Scan a folder or zip.")
+    parser.add_argument("source", help="folder or .zip archive to scan")
+    args = parser.parse_args(argv)
+    try:
+        load_dotenv()
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    with tempfile.TemporaryDirectory(prefix="cra-") as tmp:
+        try:
+            source = resolve_source(args.source, Path(tmp))
+        except InputError as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        result = scan_repo(source)  # scan inside the block: the temp folder is still there
+    for found in sorted(result.files, key=lambda f: f.rel):
+        print(f"{found.language:<12} {found.size:>8}  {found.rel}")
+    print(f"\nfiles to review: {len(result.files)}")
+    for reason, count in sorted(result.skipped.items()):
+        print(f"skipped {count} ({reason})")
     return 0
 
 

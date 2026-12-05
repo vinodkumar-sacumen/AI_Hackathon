@@ -17,6 +17,16 @@ pip install pytest ruff mypy
 cp .env.example .env    # then add the key for the provider you use
 ```
 
+## Usage
+
+```bash
+python3 code_review_engine.py ./my-repo      # a folder
+python3 code_review_engine.py ./repo.zip     # a zip archive
+```
+
+For now this only lists the files that would be reviewed and what was skipped, and why.
+Exit codes: `0` success, `2` bad input (one-line message on stderr). The review itself comes in later steps.
+
 ## Checks
 
 ```bash
