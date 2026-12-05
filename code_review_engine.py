@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import math
 import os
 import re
 import shutil
@@ -398,6 +399,87 @@ def chunk_file(source: SourceFile) -> tuple[list[Chunk], bool]:
     if chunks is None:
         return _whole_file(source.rel, lines), False
     return chunks, True
+
+
+_WORD = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
+_STRUCTURAL = frozenset({"module", "file", "block"})  # chunk symbols that name nothing
+
+
+def tokenize(text: str) -> list[str]:
+    """Split identifiers into lowercase words: getUserName -> get, user, name."""
+    return [m.group(0).lower() for m in _WORD.finditer(text)]
+
+
+def chunk_id(chunk: Chunk) -> str:
+    return f"{chunk.rel}:{chunk.start}-{chunk.end}"
+
+
+def _vector(counts: Counter[str], idf: dict[str, float]) -> dict[str, float]:
+    """TF-IDF weights scaled to length 1, so cosine similarity is a plain dot product."""
+    raw = {term: count * idf[term] for term, count in counts.items() if term in idf}
+    norm = math.sqrt(sum(w * w for w in raw.values()))
+    return {term: w / norm for term, w in raw.items()} if norm else {}
+
+
+def _names_for(symbol: str) -> list[str]:
+    if symbol in _STRUCTURAL:
+        return []
+    names = [symbol]
+    if "." in symbol:
+        names.append(symbol.rsplit(".", 1)[1])  # Thing.method is also found as method
+    return names
+
+
+@dataclass
+class Index:
+    chunks: dict[str, Chunk]
+    idf: dict[str, float]
+    vectors: dict[str, dict[str, float]]
+    symbols: dict[str, list[str]]
+
+    def similar(self, text: str, k: int = 5) -> list[tuple[str, float]]:
+        """The k chunk ids most similar to text, best first. Zero scores are dropped."""
+        query = _vector(Counter(tokenize(text)), self.idf)
+        scored: list[tuple[str, float]] = []
+        for cid, vec in self.vectors.items():
+            score = sum(w * vec.get(term, 0.0) for term, w in query.items())
+            if score > 0:
+                scored.append((cid, score))
+        scored.sort(key=lambda item: (-item[1], item[0]))  # ties broken by id: deterministic
+        return scored[:k]
+
+    def lookup(self, name: str) -> list[Chunk]:
+        return [self.chunks[cid] for cid in self.symbols.get(name, [])]
+
+
+def build_index(chunks: list[Chunk]) -> Index:
+    ids = [chunk_id(c) for c in chunks]
+    counts = {cid: Counter(tokenize(c.text)) for cid, c in zip(ids, chunks)}
+    df: Counter[str] = Counter()  # in how many chunks each word appears
+    for term_counts in counts.values():
+        df.update(term_counts.keys())
+    n = len(chunks)
+    idf = {term: math.log((1 + n) / (1 + d)) + 1 for term, d in df.items()}
+    vectors = {cid: _vector(term_counts, idf) for cid, term_counts in counts.items()}
+    symbols: dict[str, list[str]] = {}
+    for cid, chunk in zip(ids, chunks):
+        for name in _names_for(chunk.symbol):
+            symbols.setdefault(name, []).append(cid)
+    return Index(dict(zip(ids, chunks)), idf, vectors, symbols)
+
+
+def chunk_repo(scan: ScanResult) -> tuple[list[Chunk], list[str]]:
+    """Chunk every scanned file. Returns (chunks, files that could not be read)."""
+    chunks: list[Chunk] = []
+    failures: list[str] = []
+    for source in scan.files:
+        try:
+            file_chunks, _ = chunk_file(source)
+        except OSError:
+            failures.append(source.rel)  # reported as not reviewed, never a crash
+            continue
+        chunks.extend(file_chunks)
+    return chunks, failures
 
 
 ALLOWED_GIT_SCHEMES = ("https", "ssh", "file")
