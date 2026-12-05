@@ -89,7 +89,7 @@ def test_missing_path_exits_2_with_one_line_and_no_temp_folders(tmp_path, monkey
 
 def test_cli_scans_a_zip(tmp_path, capsys):
     archive = build_zip(tmp_path / "r.zip", {"src/app.py": b"print(1)\n"})
-    assert main([str(archive)]) == 0
+    assert main(["--list", str(archive)]) == 0
     out = capsys.readouterr().out
     assert "src/app.py" in out
     assert "files to review: 1" in out

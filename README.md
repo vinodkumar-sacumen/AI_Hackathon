@@ -7,7 +7,7 @@ code does not prove.
 
 **Status: under construction.** The input, scanning, chunking, indexing, context and
 model-client layers are built and tested. The review itself (detection, evidence gate,
-validation, reports) is not built yet, so the tool cannot produce findings today.
+validation, reports) is not built yet, so the tool produces candidates, not findings.
 
 ## Contents
 
@@ -32,7 +32,7 @@ repo input ──► scan ──► chunk ──► index ──► context ─�
                          function                similar                                             
 ```
 
-Only the first five stages exist today. Retrieval never decides what is a bug: it only
+Stages up to Stage 1 detection exist today. Retrieval never decides what is a bug: it only
 supplies the code a reviewer would look at. A finding can only reach the report after
 two independent checks pass it, one deterministic and one by a second model call.
 
@@ -53,20 +53,30 @@ Git URLs need `git` installed. Everything else needs nothing beyond Python.
 ## Usage
 
 ```bash
-python3 code_review_engine.py ./my-repo          # list files to review and what was skipped
-python3 code_review_engine.py ./repo.zip         # the same, for a zip archive
-python3 code_review_engine.py https://host/org/repo.git   # shallow clone, then scan
-python3 code_review_engine.py ./repo --dry-run   # what each chunk would send, with token estimates
+python3 code_review_engine.py ./my-repo --provider anthropic --model <model-id>   # review
+python3 code_review_engine.py ./my-repo --list          # files to review and what was skipped; no model calls
+python3 code_review_engine.py ./repo.zip --list         # the same, for a zip archive
+python3 code_review_engine.py https://host/org/repo.git --list   # shallow clone, then list
+python3 code_review_engine.py ./repo --dry-run          # what each chunk would send, with token estimates
+python3 code_review_engine.py ./repo --provider openai --model <model-id> --limit 2   # first 2 chunks only
 ```
 
-- **Without `--dry-run`** the tool prints each file it would review (language and size) and
-  the skip counts by reason.
+- **A plain run reviews.** Each chunk gets one Stage 1 call. The output shows one line per
+  chunk (`reviewed`, or `not reviewed` with the reason), then the totals: reviewed and not
+  reviewed counts, candidate findings (not yet verified), and calls, tokens, retries and cache
+  hits. Candidates are not findings until the evidence gate and validator pass them.
+- **`--provider`, `--model`, `--base-url`** override the environment for one run. The model
+  is always named; there is no default.
+- **`--limit N`** reviews only the first N chunks, a cost guard for a first run.
+- **`--list`** prints each file it would review (language and size) and the skip counts by
+  reason. It makes no model calls.
 - **`--dry-run`** makes no model calls. For each chunk it prints the location, the symbol,
   the context that would be sent (with labels such as `defines helper()` or
   `calls helper()` on the exact call line), and an estimated token count. It ends with a
   total and the average per chunk.
 
-**Exit codes:** `0` success, `2` bad input (one line on stderr, nothing else).
+**Exit codes:** `0` the run finished (chunks that were not reviewed are reported, not hidden),
+`2` bad input (one line on stderr, nothing else).
 
 ### Git URLs
 
@@ -101,8 +111,8 @@ cannot drift silently when a provider changes its default.
 Keys are read only from the environment, never from command-line flags, so they stay out of
 shell history and the process list. A key never appears in an error message, a repr, or a report.
 
-The model client (see below) reads these settings. The command line does not call it yet;
-that wiring comes with the detection stage.
+The review run reads these settings. Each one can also be given as a flag for a single run
+(`--provider`, `--model`, `--base-url`); a flag beats the environment. Keys are never flags.
 
 ## How the code is organised
 
@@ -152,6 +162,8 @@ requires. The sections, in order:
   credential helper rather than a token in the URL.
 - **Clones run your own Git filters** (for example Git LFS) during checkout. A cloned repo
   cannot add filters, but any filter already in your Git configuration will run.
+- **Model replies must be bare JSON.** A reply wrapped in a Markdown code fence, or cut off
+  by `max_tokens`, makes its chunk "not reviewed" with the reason. Nothing is guessed.
 - **Only model replies are cached**, in `~/.cache/cra` (or `$XDG_CACHE_HOME/cra`), never inside
   a reviewed repo. Only temperature-0 replies are kept, and the key covers the provider, model,
   base URL, settings and both prompts, never the API key. The index is rebuilt on every run.
@@ -159,7 +171,7 @@ requires. The sections, in order:
 ## Checks
 
 ```bash
-pytest -q                               # 140 tests; no network, no API key (a local stub stands in for the model)
+pytest -q                               # 171 tests; no network, no API key (a local stub stands in for the model)
 ruff check . && ruff format --check .
 mypy code_review_engine.py
 ```
@@ -181,12 +193,12 @@ formats against a stub server.
 | 3 Review | model client: configuration and two request formats | done |
 | 3 Review | retries with backoff, Retry-After, usage counting | done |
 | 3 Review | response cache | done |
-| 3 Review | Stage 1 detection with JSON output | planned |
+| 3 Review | Stage 1 rules file, prompts, strict JSON parsing, per-chunk status | done (7a) |
+| 3 Review | Stage 1 command: `--provider`, `--model`, `--base-url`, `--limit`, review run | done (7b) |
+| 3 Review | evidence gate, Stage 2 validation, status rules | next |
 | 3 Review | evidence gate, Stage 2 validation, status rules | planned |
 | 3 Review | agent tools loop (read-only, 5-call cap) | planned |
 | 4 Reports | de-duplication, Markdown and JSON reports, CI exit codes | planned |
 | 4 Reports | prompt-injection defences, API-key leak checks | planned |
 | 5 Evaluation | planted-bug repo, swiss-cheese, Trivy; precision and recall | planned |
 
-Command-line flags for provider and model are planned with the detection stage; until then the
-settings come from the environment.

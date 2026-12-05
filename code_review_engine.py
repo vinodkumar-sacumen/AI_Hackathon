@@ -9,6 +9,7 @@ import argparse
 import ast
 import contextlib
 import hashlib
+import html
 import json
 import math
 import os
@@ -1030,6 +1031,174 @@ def complete_with_retries(
     raise AssertionError("unreachable: the loop returns or raises")  # pragma: no cover
 
 
+# ---- Stage 1: rules, prompts and the model's reply -------------------------------------
+
+RULES_FILE = Path(__file__).resolve().parent / "review_rules.md"
+REQUIRED_SECTIONS = ("Common", "Stage 1", "Stage 2")
+CATEGORIES = ("bug", "security", "exception", "logic")
+SEVERITIES = ("low", "medium", "high")
+_TAG_CLOSE = re.compile(r"</(code|context)", re.IGNORECASE)
+
+
+def load_rules(path: Path = RULES_FILE) -> dict[str, str]:
+    """Split review_rules.md into its sections. A missing section is a clear user error."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as err:
+        raise InputError(f"cannot read review rules: {path.name}") from err
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            current = line[3:].strip()
+            sections[current] = []
+        elif current is not None:
+            sections[current].append(line)
+    rules = {name: "\n".join(sections.get(name, [])).strip() for name in REQUIRED_SECTIONS}
+    for name, body in rules.items():
+        if not body:
+            raise InputError(f"{path.name} has no '{name}' section")
+    return rules
+
+
+def stage1_system(rules: dict[str, str]) -> str:
+    """The system prompt: fixed rules only. Code never goes here."""
+    return f"{rules['Common']}\n\n{rules['Stage 1']}"
+
+
+def neutralise(text: str) -> str:
+    """Stop reviewed text from closing our prompt tags early, e.g. a comment with </code>."""
+    return _TAG_CLOSE.sub(r"&lt;/\1", text)
+
+
+def build_user_prompt(chunk: Chunk, context: list[ContextItem]) -> str:
+    """The user prompt: labelled context, then the chunk in a <code> tag with its line range."""
+    notes = "\n".join(f"# {item.label}\n{neutralise(item.text)}" for item in context)
+    file_attr = html.escape(chunk.rel, quote=True)
+    return (
+        f"<context>\n{notes}\n</context>\n"
+        f'<code file="{file_attr}" lines="{chunk.start}-{chunk.end}">\n'
+        f"{neutralise(chunk.text)}\n</code>"
+    )
+
+
+class ReplyError(Exception):
+    """The model's reply cannot be used. The chunk is then reported as not reviewed."""
+
+
+@dataclass(frozen=True)
+class Finding:
+    """A candidate from Stage 1. Not yet a finding: the evidence gate decides that."""
+
+    file: str
+    line_start: int
+    line_end: int
+    category: str
+    severity: str
+    title: str
+    evidence_quote: str
+    explanation: str
+
+
+def _text(item: dict[str, Any], name: str) -> str:
+    value = item.get(name)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(name)
+    return value
+
+
+def _choice(item: dict[str, Any], name: str, allowed: tuple[str, ...]) -> str:
+    value = _text(item, name)
+    if value not in allowed:
+        raise ValueError(name)
+    return value
+
+
+def _line(item: dict[str, Any], name: str) -> int:
+    value = item.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):  # bool is an int in Python
+        raise ValueError(name)
+    return value
+
+
+def _finding_from(item: object, chunk: Chunk) -> Finding | None:
+    """Return the finding if every field is valid and it points into this chunk, else None."""
+    if not isinstance(item, dict):
+        return None
+    try:
+        finding = Finding(
+            file=_text(item, "file"),
+            line_start=_line(item, "line_start"),
+            line_end=_line(item, "line_end"),
+            category=_choice(item, "category", CATEGORIES),
+            severity=_choice(item, "severity", SEVERITIES),
+            title=_text(item, "title"),
+            evidence_quote=_text(item, "evidence_quote"),
+            explanation=_text(item, "explanation"),
+        )
+    except ValueError:
+        return None
+    if finding.file != chunk.rel:
+        return None
+    if not chunk.start <= finding.line_start <= finding.line_end <= chunk.end:
+        return None
+    return finding
+
+
+def parse_reply(text: str, chunk: Chunk) -> tuple[list[Finding], int]:
+    """Read the reply. Returns (valid findings, number dropped). Strict: no guessing."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        raise ReplyError("reply was not valid JSON (possibly cut off by max_tokens)") from None
+    items = data.get("findings") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise ReplyError("reply had no findings list")
+    findings: list[Finding] = []
+    dropped = 0
+    for item in items:
+        finding = _finding_from(item, chunk)
+        if finding is None:
+            dropped += 1
+        else:
+            findings.append(finding)
+    return findings, dropped
+
+
+@dataclass(frozen=True)
+class ChunkResult:
+    """The Stage 1 outcome for one chunk: reviewed (maybe with no findings), or not reviewed."""
+
+    chunk_id: str
+    status: str  # "reviewed" or "not reviewed"
+    reason: str = ""
+    findings: tuple[Finding, ...] = ()
+    dropped: int = 0
+
+
+def review_chunk(
+    chunk: Chunk,
+    context: list[ContextItem],
+    rules: dict[str, str],
+    config: ModelConfig,
+    usage: Usage,
+    *,
+    cache: ReplyCache | None = None,
+) -> ChunkResult:
+    """Run Stage 1 on one chunk. Any failure is reported as not reviewed, never dropped."""
+    try:
+        reply = complete_with_retries(
+            config, stage1_system(rules), build_user_prompt(chunk, context), usage, cache=cache
+        )
+    except ProviderError as err:
+        return ChunkResult(chunk_id(chunk), "not reviewed", f"provider error: {err}")
+    try:
+        findings, dropped = parse_reply(reply.text, chunk)
+    except ReplyError as err:
+        return ChunkResult(chunk_id(chunk), "not reviewed", str(err))
+    return ChunkResult(chunk_id(chunk), "reviewed", "", tuple(findings), dropped)
+
+
 ALLOWED_GIT_SCHEMES = ("https", "ssh", "file")
 _SCP_STYLE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:")  # git@github.com:org/repo.git
 _USERINFO = re.compile(r"(://)[^/@\s]+@")  # the user:password part of a URL
@@ -1093,16 +1262,17 @@ def clone_repo(url: str, dest: Path) -> None:
         raise InputError(f"could not clone {redact(url)}: {redact(problem)}")
 
 
-def dry_run(source: Path) -> list[str]:
+def dry_run(source: Path, rules: dict[str, str]) -> list[str]:
     """For each chunk: what would be sent, with a token estimate. Makes no model calls."""
     scan = scan_repo(source)
     chunks, failures = chunk_repo(scan)
     links = build_links(build_index(chunks))
+    system = stage1_system(rules)  # the rules go with every chunk, so they count too
     lines: list[str] = []
     total_tokens = 0
     for chunk in chunks:
         context = build_context(chunk, links)
-        chars = len(chunk.text) + sum(len(item.text) for item in context)
+        chars = len(system) + len(build_user_prompt(chunk, context))
         total_tokens += chars // 4  # a planning estimate; Step 6 calibrates it
         lines.append(
             f"{chunk.rel}:{chunk.start}-{chunk.end}  {chunk.symbol}  (~{chars // 4} tokens)"
@@ -1110,6 +1280,7 @@ def dry_run(source: Path) -> list[str]:
         lines.extend(f"    {item.label}" for item in context)
     lines.append("")
     lines.append(f"files: {len(scan.files)}  chunks: {len(chunks)}")
+    lines.append(f"stage 1 rules sent with each chunk: ~{len(system) // 4} tokens")
     if chunks:
         average = total_tokens // len(chunks)
         lines.append(f"estimated input tokens: {total_tokens}  (average {average} per chunk)")
@@ -1118,16 +1289,108 @@ def dry_run(source: Path) -> list[str]:
     return lines
 
 
+def positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a whole number: {text}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def _print_listing(scan: ScanResult) -> None:
+    for found in sorted(scan.files, key=lambda f: f.rel):
+        print(f"{found.language:<12} {found.size:>8}  {found.rel}")
+    print(f"\nfiles to review: {len(scan.files)}")
+    for reason, count in sorted(scan.skipped.items()):
+        print(f"skipped {count} ({reason})")
+
+
+def _print_dry_run(source: Path) -> int:
+    try:
+        rules = load_rules()
+    except InputError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    try:
+        for line in dry_run(source, rules):
+            print(line)
+    except BrokenPipeError:  # output piped into head, less and so on: stop quietly
+        return 0
+    return 0
+
+
+def _review(source: Path, args: argparse.Namespace) -> int:
+    """Run Stage 1 on each chunk (or the first --limit), print each outcome, then the totals."""
+    try:
+        rules = load_rules()
+        config = load_config(
+            os.environ, provider=args.provider, model=args.model, base_url=args.base_url
+        )
+    except InputError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    chunks, failures = chunk_repo(scan_repo(source))
+    links = build_links(build_index(chunks))
+    cache = open_cache(os.environ)
+    selected = chunks[: args.limit] if args.limit else chunks
+    left_out = len(chunks) - len(selected)
+    usage = Usage()
+    reviewed = candidates = dropped = 0
+    not_reviewed = len(failures) + left_out
+    for rel in failures:
+        print(f"{rel}  not reviewed (unreadable)")
+    for chunk in selected:
+        result = review_chunk(chunk, build_context(chunk, links), rules, config, usage, cache=cache)
+        label = f"{chunk.rel}:{chunk.start}-{chunk.end}  {chunk.symbol}"
+        if result.status == "reviewed":
+            reviewed += 1
+            candidates += len(result.findings)
+            dropped += result.dropped
+            print(f"{label}  reviewed")
+        else:
+            not_reviewed += 1
+            print(f"{label}  not reviewed: {result.reason}")
+    print(f"\nreviewed: {reviewed}  not reviewed: {not_reviewed}")
+    if left_out:
+        print(f"left out by --limit: {left_out}")
+    print(f"candidate findings (not yet verified): {candidates}  dropped malformed: {dropped}")
+    print(
+        f"calls: {usage.calls}  input tokens: {usage.input_tokens}  "
+        f"output tokens: {usage.output_tokens}  retries: {usage.retries}  "
+        f"cache hits: {usage.cache_hits}"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Scan a folder or zip and print what would be reviewed. Review comes in later steps."""
-    parser = argparse.ArgumentParser(prog="code_review_engine", description="Scan a folder or zip.")
-    parser.add_argument("source", help="folder or .zip archive to scan")
-    parser.add_argument(
+    """Review a folder, zip or Git URL with Stage 1. --list and --dry-run make no model calls."""
+    parser = argparse.ArgumentParser(
+        prog="code_review_engine", description="Review a folder, .zip archive or Git URL."
+    )
+    parser.add_argument("source", help="folder, .zip archive or Git URL")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--list", action="store_true", help="list the files to review and what was skipped"
+    )
+    mode.add_argument(
         "--dry-run",
         action="store_true",
         help="show what each chunk would send, with token estimates; makes no model calls",
     )
+    parser.add_argument(
+        "--limit",
+        type=positive_int,
+        metavar="N",
+        help="review only the first N chunks (cost guard)",
+    )
+    parser.add_argument("--provider", help="anthropic, openai, openrouter or openai-compatible")
+    parser.add_argument("--model", help="the model id, exactly as your provider names it")
+    parser.add_argument("--base-url", help="server address, e.g. http://localhost:11434/v1")
     args = parser.parse_args(argv)
+    if args.limit is not None and (args.list or args.dry_run):
+        parser.error("--limit applies to a review run only")
     try:
         load_dotenv()
     except ValueError as err:
@@ -1139,20 +1402,12 @@ def main(argv: list[str] | None = None) -> int:
         except InputError as err:
             print(f"error: {err}", file=sys.stderr)
             return 2
-        if args.dry_run:  # inside the block: the temp folder is still there
-            try:
-                for line in dry_run(source):
-                    print(line)
-            except BrokenPipeError:  # output piped into head, less and so on: stop quietly
-                return 0
+        if args.list:  # inside the block: the temp folder is still there
+            _print_listing(scan_repo(source))
             return 0
-        result = scan_repo(source)
-    for found in sorted(result.files, key=lambda f: f.rel):
-        print(f"{found.language:<12} {found.size:>8}  {found.rel}")
-    print(f"\nfiles to review: {len(result.files)}")
-    for reason, count in sorted(result.skipped.items()):
-        print(f"skipped {count} ({reason})")
-    return 0
+        if args.dry_run:
+            return _print_dry_run(source)
+        return _review(source, args)
 
 
 if __name__ == "__main__":
