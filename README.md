@@ -156,7 +156,7 @@ requires. The sections, in order:
 ## Checks
 
 ```bash
-pytest -q                               # 118 tests; no network, no API key (a local stub stands in for the model)
+pytest -q                               # 129 tests; no network, no API key (a local stub stands in for the model)
 ruff check . && ruff format --check .
 mypy code_review_engine.py
 ```
@@ -175,8 +175,9 @@ formats against a stub server.
 | 1 Foundation | chunking: Python and other languages | done |
 | 2 Retrieval | embeddings and index, symbol table | done |
 | 2 Retrieval | context: imports, callees, callers, similar code, dry run | done |
-| 3 Review | model client: configuration and two request formats | done (no retries yet) |
-| 3 Review | retries, backoff, response cache, usage tracking | next |
+| 3 Review | model client: configuration and two request formats | done |
+| 3 Review | retries with backoff, Retry-After, usage counting | done |
+| 3 Review | response cache | next |
 | 3 Review | Stage 1 detection with JSON output | planned |
 | 3 Review | evidence gate, Stage 2 validation, status rules | planned |
 | 3 Review | agent tools loop (read-only, 5-call cap) | planned |

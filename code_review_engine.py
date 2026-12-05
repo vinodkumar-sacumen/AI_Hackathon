@@ -10,17 +10,19 @@ import ast
 import json
 import math
 import os
+import random
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import zipfile
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -718,11 +720,34 @@ class Completion:
 
 
 class ProviderError(Exception):
-    """A failed call. status is the HTTP status, or None for network and format errors."""
+    """A failed call. status is the HTTP status, or None for network and format errors.
 
-    def __init__(self, status: int | None, message: str) -> None:
+    transient marks errors worth retrying (network, 429, 5xx). retry_after is the
+    server's Retry-After wait in seconds, when it sent one.
+    """
+
+    def __init__(
+        self,
+        status: int | None,
+        message: str,
+        *,
+        retry_after: float | None = None,
+        transient: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
+        self.transient = transient
+
+
+def _retry_after(value: str | None) -> float | None:
+    """Parse a Retry-After header given as seconds; an HTTP date is ignored (None)."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
 
 
 def load_config(
@@ -776,12 +801,19 @@ def _post(
             raw = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as err:
         body = err.read().decode("utf-8", "replace")
-        raise ProviderError(err.code, _describe(err.code, body, secret)) from None
+        # 429 (rate limit) and 5xx (server trouble) may succeed later; 4xx otherwise will not.
+        transient = err.code == 429 or err.code >= 500
+        raise ProviderError(
+            err.code,
+            _describe(err.code, body, secret),
+            retry_after=_retry_after(err.headers.get("Retry-After")),
+            transient=transient,
+        ) from None
     except OSError as err:  # URLError and timeouts are both OSError
         reason = str(getattr(err, "reason", err))
         if secret:
             reason = reason.replace(secret, "***")
-        raise ProviderError(None, f"network error: {reason}") from None
+        raise ProviderError(None, f"network error: {reason}", transient=True) from None
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -848,6 +880,63 @@ def complete(config: ModelConfig, system: str, user: str) -> Completion:
     if config.provider == "anthropic":
         return _anthropic(config, system, user)
     return _openai(config, system, user)
+
+
+MAX_ATTEMPTS = 4  # one try plus three retries
+BASE_DELAY_S = 1.0  # waits grow 1, 2, 4 ... seconds
+MAX_DELAY_S = 30.0  # no single wait is longer than this
+
+
+def retry_delay(attempt: int, retry_after: float | None, jitter: float) -> float:
+    """Seconds to wait after failed attempt number `attempt` (1-based).
+
+    Exponential backoff plus a little random jitter, so parallel runs do not retry in
+    step. A server's Retry-After is a minimum wait, still capped at MAX_DELAY_S.
+    """
+    delay = min(BASE_DELAY_S * 2.0 ** (attempt - 1) + jitter, MAX_DELAY_S)
+    if retry_after is not None:
+        delay = max(delay, min(retry_after, MAX_DELAY_S))
+    return delay
+
+
+@dataclass
+class Usage:
+    """Totals for one run: how many calls succeeded, tokens used, retries and failures."""
+
+    calls: int = 0  # successful calls only
+    input_tokens: int = 0
+    output_tokens: int = 0
+    retries: int = 0
+    failures: int = 0  # calls that gave up after the last attempt or on a permanent error
+
+    def add(self, result: Completion) -> Completion:
+        self.calls += 1
+        self.input_tokens += result.input_tokens
+        self.output_tokens += result.output_tokens
+        return result
+
+
+def complete_with_retries(
+    config: ModelConfig,
+    system: str,
+    user: str,
+    usage: Usage,
+    *,
+    attempts: int = MAX_ATTEMPTS,
+    sleep: Callable[[float], None] = time.sleep,
+    jitter: Callable[[], float] = random.random,
+) -> Completion:
+    """Call the model, retrying only transient failures; record every call in usage."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return usage.add(complete(config, system, user))
+        except ProviderError as err:
+            if not err.transient or attempt == attempts:
+                usage.failures += 1
+                raise
+            usage.retries += 1
+            sleep(retry_delay(attempt, err.retry_after, jitter()))
+    raise AssertionError("unreachable: the loop returns or raises")  # pragma: no cover
 
 
 ALLOWED_GIT_SCHEMES = ("https", "ssh", "file")
