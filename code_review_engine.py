@@ -6,6 +6,7 @@ Standard library only. See CLAUDE.md for rules and README.md for usage.
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 import shutil
@@ -217,6 +218,119 @@ def resolve_source(arg: str, tmp: Path) -> Path:
     if path.exists():
         raise InputError(f"not a folder or .zip archive: {arg}")
     raise InputError(f"path not found: {arg}")
+
+
+MAX_CHUNK_LINES = 80
+OVERLAP_LINES = 10  # each window repeats this many lines of the previous one
+
+
+@dataclass(frozen=True)
+class Chunk:
+    rel: str
+    start: int  # absolute line number, 1-based, inclusive
+    end: int
+    symbol: str  # "load", "Thing.method", "module" (code outside any definition), or "file"
+    text: str
+
+
+def _windows(start: int, end: int) -> list[tuple[int, int]]:
+    """Split lines start..end into windows of at most MAX_CHUNK_LINES, overlapping."""
+    if end - start + 1 <= MAX_CHUNK_LINES:
+        return [(start, end)]
+    step = MAX_CHUNK_LINES - OVERLAP_LINES
+    spans: list[tuple[int, int]] = []
+    for first in range(start, end + 1, step):
+        last = min(first + MAX_CHUNK_LINES - 1, end)
+        spans.append((first, last))
+        if last == end:
+            break
+    return spans
+
+
+def _start_line(node: ast.stmt) -> int:
+    """First line of a definition, counting its decorators."""
+    decorators: list[ast.expr] = list(getattr(node, "decorator_list", []))
+    return min([node.lineno, *(d.lineno for d in decorators)])
+
+
+def _end_line(node: ast.stmt) -> int:
+    return node.end_lineno or node.lineno
+
+
+def _split_class(node: ast.ClassDef, start: int) -> list[tuple[int, int, str]]:
+    """A long class becomes its header plus one span per method, named Class.method."""
+    methods = [n for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    if not methods:
+        return [(start, _end_line(node), node.name)]
+    spans = [(start, _start_line(methods[0]) - 1, node.name)]
+    for method in methods:
+        spans.append((_start_line(method), _end_line(method), f"{node.name}.{method.name}"))
+    return spans
+
+
+def _definitions(tree: ast.Module) -> list[tuple[int, int, str]]:
+    spans: list[tuple[int, int, str]] = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        start = _start_line(node)
+        if isinstance(node, ast.ClassDef) and _end_line(node) - start + 1 > MAX_CHUNK_LINES:
+            spans.extend(_split_class(node, start))
+        else:
+            spans.append((start, _end_line(node), node.name))
+    return spans
+
+
+def _with_gaps(spans: list[tuple[int, int, str]], lines: list[str]) -> list[tuple[int, int, str]]:
+    """Add a 'module' span for each run of non-blank lines no definition covers."""
+    covered: set[int] = set()
+    for first, last, _ in spans:
+        covered.update(range(first, last + 1))
+    gaps: list[tuple[int, int, str]] = []
+    n = len(lines)
+    line_no = 1
+    while line_no <= n:
+        if line_no in covered:
+            line_no += 1
+            continue
+        run_start = line_no
+        while line_no <= n and line_no not in covered:
+            line_no += 1
+        if any(lines[i - 1].strip() for i in range(run_start, line_no)):
+            gaps.append((run_start, line_no - 1, "module"))
+    return sorted(spans + gaps)
+
+
+def _chunks_for(rel: str, lines: list[str], spans: list[tuple[int, int, str]]) -> list[Chunk]:
+    chunks: list[Chunk] = []
+    for first, last, symbol in spans:
+        for w_first, w_last in _windows(first, last):
+            text = "\n".join(lines[w_first - 1 : w_last])
+            chunks.append(Chunk(rel, w_first, w_last, symbol, text))
+    return chunks
+
+
+def _whole_file(rel: str, lines: list[str]) -> list[Chunk]:
+    spans = [(1, len(lines), "file")] if lines else []
+    return _chunks_for(rel, lines, spans)
+
+
+def chunk_text(rel: str, text: str) -> tuple[list[Chunk], bool]:
+    """Chunk Python source. Returns (chunks, by_symbol); by_symbol is False on fixed windows."""
+    lines = text.splitlines()
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):  # ValueError: NUL bytes. Fall back, never crash.
+        return _whole_file(rel, lines), False
+    return _chunks_for(rel, lines, _with_gaps(_definitions(tree), lines)), True
+
+
+def chunk_file(source: SourceFile) -> tuple[list[Chunk], bool]:
+    """Read and chunk one scanned file. Non-Python files get fixed windows until Step 3b."""
+    text = source.path.read_text(encoding="utf-8", errors="replace")
+    if source.language != "Python":
+        return _whole_file(source.rel, text.splitlines()), False
+    return chunk_text(source.rel, text)
 
 
 ALLOWED_GIT_SCHEMES = ("https", "ssh", "file")
