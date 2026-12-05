@@ -80,7 +80,7 @@ def test_module_code_is_kept(tmp_path):
     assert [(c.symbol, c.start, c.end) for c in chunks] == [("module", 1, 4), ("f", 5, 6)]
 
 
-def test_non_python_uses_fixed_windows_for_now(tmp_path):
+def test_file_without_declarations_uses_fixed_windows(tmp_path):
     text = "var a = 1;\n" * 100
     chunks, by_symbol = chunk_file(source(tmp_path, "a.js", text, language="JavaScript"))
     assert not by_symbol

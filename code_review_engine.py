@@ -325,12 +325,79 @@ def chunk_text(rel: str, text: str) -> tuple[list[Chunk], bool]:
     return _chunks_for(rel, lines, _with_gaps(_definitions(tree), lines)), True
 
 
+# Boundary rules are heuristics, not parsers. A wrong boundary costs recall (a split
+# function reads as a fragment), never precision: the evidence gate rejects quotes
+# that are not in the file, so a boundary cannot invent a finding.
+_MODIFIERS = (
+    r"(?:(?:export|public|private|protected|internal|static|final|abstract|async|override"
+    r"|default|pub)\s+)*"
+)
+_BRACE_DECL = re.compile(
+    r"^\s*"
+    + _MODIFIERS
+    + r"(?:function|class|interface|struct|enum|impl|fn|func|trait|object)\s+"
+    + r"(?:\([^)]*\)\s*)?[A-Za-z_]"  # optional Go receiver, then an identifier
+)
+_RUBY_DECL = re.compile(r"^\s*(?:def|class|module)\s+[A-Za-z_]")
+_SHELL_DECL = re.compile(r"^\s*(?:function\s+[A-Za-z_]|[A-Za-z_][\w-]*\s*\(\))")
+_SQL_DECL = re.compile(r"^(?:CREATE|ALTER|SELECT|INSERT|UPDATE|DELETE|WITH)\b", re.IGNORECASE)
+_NAME = re.compile(
+    r"\b(?:function|class|interface|struct|enum|impl|fn|func|trait|object|def|module)\s+"
+    + r"(?:\([^)]*\)\s*)?([A-Za-z_][\w.:]*)"
+)
+BOUNDARY_BY_LANGUAGE: dict[str, re.Pattern[str]] = {
+    **dict.fromkeys(
+        (
+            "JavaScript",
+            "TypeScript",
+            "Java",
+            "Go",
+            "C#",
+            "C/C++",
+            "Rust",
+            "Kotlin",
+            "Swift",
+            "Scala",
+            "PHP",
+        ),
+        _BRACE_DECL,
+    ),
+    "Ruby": _RUBY_DECL,
+    "Shell": _SHELL_DECL,
+    "SQL": _SQL_DECL,
+}
+
+
+def _name_of(line: str) -> str:
+    match = _NAME.search(line)
+    return match.group(1) if match else "block"
+
+
+def chunk_by_pattern(rel: str, lines: list[str], pattern: re.Pattern[str]) -> list[Chunk] | None:
+    """Split at each line the pattern starts with. None when the file has no boundary."""
+    starts = [number for number, line in enumerate(lines, 1) if pattern.match(line)]
+    if not starts:
+        return None
+    spans: list[tuple[int, int, str]] = []
+    if starts[0] > 1 and any(line.strip() for line in lines[: starts[0] - 1]):
+        spans.append((1, starts[0] - 1, "module"))  # code before the first declaration
+    bounds = starts + [len(lines) + 1]
+    for first, following in zip(bounds, bounds[1:]):
+        spans.append((first, following - 1, _name_of(lines[first - 1])))
+    return _chunks_for(rel, lines, spans)
+
+
 def chunk_file(source: SourceFile) -> tuple[list[Chunk], bool]:
-    """Read and chunk one scanned file. Non-Python files get fixed windows until Step 3b."""
+    """Read and chunk one scanned file. Returns (chunks, by_symbol)."""
     text = source.path.read_text(encoding="utf-8", errors="replace")
-    if source.language != "Python":
-        return _whole_file(source.rel, text.splitlines()), False
-    return chunk_text(source.rel, text)
+    if source.language == "Python":
+        return chunk_text(source.rel, text)
+    lines = text.splitlines()
+    pattern = BOUNDARY_BY_LANGUAGE.get(source.language)
+    chunks = chunk_by_pattern(source.rel, lines, pattern) if pattern else None
+    if chunks is None:
+        return _whole_file(source.rel, lines), False
+    return chunks, True
 
 
 ALLOWED_GIT_SCHEMES = ("https", "ssh", "file")
