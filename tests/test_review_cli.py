@@ -87,12 +87,36 @@ def test_a_plain_run_reviews_every_chunk(stub_llm, repo, capsys):
     assert len(stub_llm.requests) == 2
 
 
-def test_a_candidate_is_counted_but_not_called_a_finding(stub_llm, repo, capsys):
+def test_a_candidate_with_a_real_quote_is_evidence_backed(stub_llm, repo, capsys):
     # The same reply goes to both chunks: it is valid for a.py and wrong for b.py.
     stub_llm.script((200, reply(ONE_FINDING)), (200, reply(ONE_FINDING)))
     assert main(review_args(repo, stub_llm)) == 0
     out = capsys.readouterr().out
-    assert "candidate findings (not yet verified): 1  dropped malformed: 1" in out
+    assert "candidates: 1  evidence-backed: 1  rejected: 0  dropped malformed: 1" in out
+
+
+FAKE_QUOTE = ONE_FINDING.replace("return 1", "return 1/0")  # the spacing is invented
+
+
+def test_a_fabricated_quote_is_rejected_and_hidden_by_default(stub_llm, repo, capsys):
+    stub_llm.script((200, reply(FAKE_QUOTE)), (200, reply(FAKE_QUOTE)))
+    assert main(review_args(repo, stub_llm)) == 0
+    out = capsys.readouterr().out
+    assert "candidates: 1  evidence-backed: 0  rejected: 1  dropped malformed: 1" in out
+    assert "rejected a.py" not in out
+
+
+def test_show_rejected_prints_each_rejection_with_its_reason(stub_llm, repo, capsys):
+    stub_llm.script((200, reply(FAKE_QUOTE)), (200, reply(FAKE_QUOTE)))
+    assert main(review_args(repo, stub_llm, "--show-rejected")) == 0
+    out = capsys.readouterr().out
+    assert "    rejected a.py:2  Returns a constant  (quote not found at lines 2-2)" in out
+
+
+def test_show_rejected_is_a_review_only_flag(repo):
+    with pytest.raises(SystemExit) as exc:
+        main(["--list", "--show-rejected", str(repo)])
+    assert exc.value.code == 2
 
 
 def test_a_failed_chunk_is_not_reviewed_and_the_run_goes_on(stub_llm, repo, capsys):

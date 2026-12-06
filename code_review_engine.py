@@ -1165,15 +1165,66 @@ def parse_reply(text: str, chunk: Chunk) -> tuple[list[Finding], int]:
     return findings, dropped
 
 
+def _lines_of(text: str) -> list[str]:
+    """Lines with CRLF folded and trailing whitespace removed: the only forgiveness allowed."""
+    return [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
+
+
+def _find(text: str, quote: str) -> int:
+    """Index of quote in text, or -1. A quote that starts with spaces must start a line."""
+    at = text.find(quote)
+    while at != -1:
+        if not quote[:1].isspace() or at == 0 or text[at - 1] == "\n":
+            return at
+        at = text.find(quote, at + 1)
+    return -1
+
+
+def check_quote(finding: Finding, chunk: Chunk) -> str | None:
+    """None if the quote appears on the claimed lines; otherwise the reason it does not.
+
+    The chunk text is exactly lines chunk.start..chunk.end of the file, so no file is read.
+    Nothing here calls a model: this is the deterministic half of the two-check rule.
+    """
+    lines = _lines_of(chunk.text)
+    if lines and lines[-1] == "":
+        lines.pop()  # the newline that ends the last line, not a line of its own
+    quote_lines = _lines_of(finding.evidence_quote)
+    while quote_lines and quote_lines[0] == "":
+        quote_lines.pop(0)
+    while quote_lines and quote_lines[-1] == "":
+        quote_lines.pop()
+    if not quote_lines:
+        return "quote is blank"
+    quote = "\n".join(quote_lines)
+    first = finding.line_start - chunk.start
+    last = finding.line_end - chunk.start
+    if _find("\n".join(lines[first : last + 1]), quote) != -1:
+        return None
+    whole = "\n".join(lines)
+    at = _find(whole, quote)
+    claimed = f"{finding.line_start}-{finding.line_end}"
+    if at == -1:
+        return f"quote not found at lines {claimed}"
+    where = chunk.start + whole[:at].count("\n")
+    span = quote.count("\n")
+    return f"quote found at lines {where}-{where + span}, not the claimed {claimed}"
+
+
 @dataclass(frozen=True)
 class ChunkResult:
-    """The Stage 1 outcome for one chunk: reviewed (maybe with no findings), or not reviewed."""
+    """The Stage 1 outcome for one chunk: reviewed (maybe with no findings), or not reviewed.
+
+    findings are the evidence-backed candidates; rejected pairs each failed candidate
+    with the reason the gate gave.
+    """
 
     chunk_id: str
     status: str  # "reviewed" or "not reviewed"
     reason: str = ""
     findings: tuple[Finding, ...] = ()
     dropped: int = 0
+    rejected: tuple[tuple[Finding, str], ...] = ()
 
 
 def review_chunk(
@@ -1193,10 +1244,18 @@ def review_chunk(
     except ProviderError as err:
         return ChunkResult(chunk_id(chunk), "not reviewed", f"provider error: {err}")
     try:
-        findings, dropped = parse_reply(reply.text, chunk)
+        candidates, dropped = parse_reply(reply.text, chunk)
     except ReplyError as err:
         return ChunkResult(chunk_id(chunk), "not reviewed", str(err))
-    return ChunkResult(chunk_id(chunk), "reviewed", "", tuple(findings), dropped)
+    accepted: list[Finding] = []
+    rejected: list[tuple[Finding, str]] = []
+    for candidate in candidates:
+        reason = check_quote(candidate, chunk)
+        if reason is None:
+            accepted.append(candidate)
+        else:
+            rejected.append((candidate, reason))
+    return ChunkResult(chunk_id(chunk), "reviewed", "", tuple(accepted), dropped, tuple(rejected))
 
 
 ALLOWED_GIT_SCHEMES = ("https", "ssh", "file")
@@ -1337,7 +1396,7 @@ def _review(source: Path, args: argparse.Namespace) -> int:
     selected = chunks[: args.limit] if args.limit else chunks
     left_out = len(chunks) - len(selected)
     usage = Usage()
-    reviewed = candidates = dropped = 0
+    reviewed = evidence = rejected_total = dropped = 0
     not_reviewed = len(failures) + left_out
     for rel in failures:
         print(f"{rel}  not reviewed (unreadable)")
@@ -1346,16 +1405,23 @@ def _review(source: Path, args: argparse.Namespace) -> int:
         label = f"{chunk.rel}:{chunk.start}-{chunk.end}  {chunk.symbol}"
         if result.status == "reviewed":
             reviewed += 1
-            candidates += len(result.findings)
+            evidence += len(result.findings)
+            rejected_total += len(result.rejected)
             dropped += result.dropped
             print(f"{label}  reviewed")
+            if args.show_rejected:
+                for item, reason in result.rejected:
+                    print(f"    rejected {item.file}:{item.line_start}  {item.title}  ({reason})")
         else:
             not_reviewed += 1
             print(f"{label}  not reviewed: {result.reason}")
     print(f"\nreviewed: {reviewed}  not reviewed: {not_reviewed}")
     if left_out:
         print(f"left out by --limit: {left_out}")
-    print(f"candidate findings (not yet verified): {candidates}  dropped malformed: {dropped}")
+    print(
+        f"candidates: {evidence + rejected_total}  evidence-backed: {evidence}  "
+        f"rejected: {rejected_total}  dropped malformed: {dropped}"
+    )
     print(
         f"calls: {usage.calls}  input tokens: {usage.input_tokens}  "
         f"output tokens: {usage.output_tokens}  retries: {usage.retries}  "
@@ -1385,12 +1451,20 @@ def main(argv: list[str] | None = None) -> int:
         metavar="N",
         help="review only the first N chunks (cost guard)",
     )
+    parser.add_argument(
+        "--show-rejected",
+        action="store_true",
+        help="print each candidate the evidence gate rejected, with the reason",
+    )
     parser.add_argument("--provider", help="anthropic, openai, openrouter or openai-compatible")
     parser.add_argument("--model", help="the model id, exactly as your provider names it")
     parser.add_argument("--base-url", help="server address, e.g. http://localhost:11434/v1")
     args = parser.parse_args(argv)
-    if args.limit is not None and (args.list or args.dry_run):
+    review_only = args.list or args.dry_run
+    if args.limit is not None and review_only:
         parser.error("--limit applies to a review run only")
+    if args.show_rejected and review_only:
+        parser.error("--show-rejected applies to a review run only")
     try:
         load_dotenv()
     except ValueError as err:

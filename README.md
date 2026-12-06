@@ -63,8 +63,12 @@ python3 code_review_engine.py ./repo --provider openai --model <model-id> --limi
 
 - **A plain run reviews.** Each chunk gets one Stage 1 call. The output shows one line per
   chunk (`reviewed`, or `not reviewed` with the reason), then the totals: reviewed and not
-  reviewed counts, candidate findings (not yet verified), and calls, tokens, retries and cache
-  hits. Candidates are not findings until the evidence gate and validator pass them.
+  reviewed counts, candidates (split into evidence-backed and rejected), and calls, tokens,
+  retries and cache hits. Evidence-backed candidates still await Stage 2 validation.
+- **Evidence gate.** A candidate's `evidence_quote` must appear exactly on its claimed lines.
+  Only CRLF line endings and trailing spaces are forgiven. Different spacing, indentation or
+  wrong lines are rejected with a reason. The gate never adds a candidate.
+- **`--show-rejected`** prints each rejected candidate with its reason. Review runs only.
 - **`--provider`, `--model`, `--base-url`** override the environment for one run. The model
   is always named; there is no default.
 - **`--limit N`** reviews only the first N chunks, a cost guard for a first run.
@@ -171,7 +175,7 @@ requires. The sections, in order:
 ## Checks
 
 ```bash
-pytest -q                               # 171 tests; no network, no API key (a local stub stands in for the model)
+pytest -q                               # 185 tests; no network, no API key (a local stub stands in for the model)
 ruff check . && ruff format --check .
 mypy code_review_engine.py
 ```
@@ -195,8 +199,8 @@ formats against a stub server.
 | 3 Review | response cache | done |
 | 3 Review | Stage 1 rules file, prompts, strict JSON parsing, per-chunk status | done (7a) |
 | 3 Review | Stage 1 command: `--provider`, `--model`, `--base-url`, `--limit`, review run | done (7b) |
-| 3 Review | evidence gate, Stage 2 validation, status rules | next |
-| 3 Review | evidence gate, Stage 2 validation, status rules | planned |
+| 3 Review | evidence gate: quote must match its claimed lines, `--show-rejected` | done (8) |
+| 3 Review | Stage 2 validation (second model check), status rules | next |
 | 3 Review | agent tools loop (read-only, 5-call cap) | planned |
 | 4 Reports | de-duplication, Markdown and JSON reports, CI exit codes | planned |
 | 4 Reports | prompt-injection defences, API-key leak checks | planned |
