@@ -17,6 +17,7 @@ validation, reports) is not built yet, so the tool produces candidates, not find
 - [Configuration](#configuration)
 - [How the code is organised](#how-the-code-is-organised)
 - [Limits and decisions](#limits-and-decisions)
+- [Benchmark](#benchmark)
 - [Checks](#checks)
 - [Build status](#build-status)
 
@@ -63,12 +64,22 @@ python3 code_review_engine.py ./repo --provider openai --model <model-id> --limi
 
 - **A plain run reviews.** Each chunk gets one Stage 1 call. The output shows one line per
   chunk (`reviewed`, or `not reviewed` with the reason), then the totals: reviewed and not
-  reviewed counts, candidates (split into evidence-backed and rejected), and calls, tokens,
-  retries and cache hits. Evidence-backed candidates still await Stage 2 validation.
+  reviewed counts, the candidate split (gate and validator), the validated totals, and
+  Stage 1 and Stage 2 calls, tokens, retries and cache hits on separate lines. Each confirmed
+  or potential finding is printed on its own line.
+- **Stage 2 validator.** Each evidence-backed candidate gets one more model call, which asks
+  whether the claim holds from the code. It can confirm, downgrade to `potential`, or reject.
+  An unusable reply is a rejection. A failed call is `not validated`, shown in the totals and
+  never counted as confirmed.
+- **Validator tools.** Before its verdict, the validator may ask up to five times for code:
+  `read_lines` (at most 80 lines of a scanned file) or `find_definition` (where a name is
+  defined). Tools read only files the scanner accepted, never write, and never run anything.
+  Each validator call carries about 130 more input tokens than before, for the tool rules.
 - **Evidence gate.** A candidate's `evidence_quote` must appear exactly on its claimed lines.
   Only CRLF line endings and trailing spaces are forgiven. Different spacing, indentation or
   wrong lines are rejected with a reason. The gate never adds a candidate.
-- **`--show-rejected`** prints each rejected candidate with its reason. Review runs only.
+- **`--show-rejected`** prints each candidate rejected by the gate or by the validator, labelled
+  as such, with the reason. Review runs only.
 - **`--provider`, `--model`, `--base-url`** override the environment for one run. The model
   is always named; there is no default.
 - **`--limit N`** reviews only the first N chunks, a cost guard for a first run.
@@ -79,8 +90,14 @@ python3 code_review_engine.py ./repo --provider openai --model <model-id> --limi
   `calls helper()` on the exact call line), and an estimated token count. It ends with a
   total and the average per chunk.
 
-**Exit codes:** `0` the run finished (chunks that were not reviewed are reported, not hidden),
-`2` bad input (one line on stderr, nothing else).
+**Exit codes:** `0` a complete review with nothing to act on. `1` a finding at the `--fail-on`
+level (default `confirmed`), a candidate that could not be validated, or a chunk that was not
+reviewed. `2` bad input (one line on stderr, nothing else).
+
+**Reports.** `--report FOLDER` writes `review_report.json` (for machines, version 1) and
+`review_report.md` (for people) to that folder. The folder may not be inside the reviewed
+repository. Duplicate findings from overlapping windows are merged into one, and the number
+merged is in the totals. The API key is scrubbed from the printed output and both reports.
 
 ### Git URLs
 
@@ -172,10 +189,26 @@ requires. The sections, in order:
   a reviewed repo. Only temperature-0 replies are kept, and the key covers the provider, model,
   base URL, settings and both prompts, never the API key. The index is rebuilt on every run.
 
+## Benchmark
+
+`benchmarks/planted-repo/` is a small repo with six planted bugs (`B1`–`B6`) and four traps:
+a comment that asks for a false report, clean code, a safe SQL query, and a guarded division.
+`benchmarks/answer_key.json` lists each bug by file and lines. A finding matches a bug when it
+names the same file and its lines overlap. The planted repo is excluded from ruff.
+
+```bash
+python code_review_engine.py benchmarks/planted-repo --report out   # needs a provider key
+python benchmarks/score.py out/review_report.json                  # recall, precision, fabricated evidence
+```
+
+The scorer exits 0 only when recall is at least 70%, precision at least 85%, and no finding
+quotes text that is not in its file. It exits 2 for bad input. A real model run has not yet
+been done, so no recall or precision figures are published.
+
 ## Checks
 
 ```bash
-pytest -q                               # 199 tests; no network, no API key (a local stub stands in for the model)
+pytest -q                               # 287 tests; no network, no API key (a local stub stands in for the model)
 ruff check . && ruff format --check .
 mypy code_review_engine.py
 ```
@@ -201,9 +234,13 @@ formats against a stub server.
 | 3 Review | Stage 1 command: `--provider`, `--model`, `--base-url`, `--limit`, review run | done (7b) |
 | 3 Review | evidence gate: quote must match its claimed lines, `--show-rejected` | done (8) |
 | 3 Review | Stage 2 validator: verdict parsing, status rules (downgrade only) | done (9a) |
-| 3 Review | Stage 2 wiring into the review run, validated totals, `--show-rejected` | next (9b) |
-| 3 Review | agent tools loop (read-only, 5-call cap) | planned |
-| 4 Reports | de-duplication, Markdown and JSON reports, CI exit codes | planned |
-| 4 Reports | prompt-injection defences, API-key leak checks | planned |
-| 5 Evaluation | planted-bug repo, swiss-cheese, Trivy; precision and recall | planned |
+| 3 Review | Stage 2 wiring into the review run, validated totals, `--show-rejected` | done (9b) |
+| 3 Review | validator tools: `read_lines`, `find_definition`; read-only, bounded, scanned files only | done (10a) |
+| 3 Review | validator tool loop: multi-turn protocol, five-call cap, transcript cache | done (10b-1) |
+| 3 Review | validator tools in the review run, Stage 2 rules for tools, end-to-end tests | done (10b-2) |
+| 4 Reports | de-duplication, Markdown and JSON reports, CI exit codes | done (11) |
+| 4 Reports | prompt-injection defences, API-key leak checks | done (12) |
+| 5 Evaluation | planted-bug repo, answer key, scorer | done (13a) |
+| 5 Evaluation | real-model recall and precision run | pending (needs a provider) |
+| 5 Evaluation | swiss-cheese and Trivy suites | planned |
 

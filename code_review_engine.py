@@ -26,7 +26,7 @@ import urllib.request
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -826,13 +826,13 @@ def _post(
     return data
 
 
-def _anthropic(config: ModelConfig, system: str, user: str) -> Completion:
+def _anthropic(config: ModelConfig, system: str, messages: list[dict[str, str]]) -> Completion:
     payload: dict[str, Any] = {
         "model": config.model,
         "max_tokens": config.max_tokens,
         "temperature": config.temperature,
         "system": system,  # the rules: fixed for every chunk
-        "messages": [{"role": "user", "content": user}],  # the code: never in the system part
+        "messages": messages,  # the code lives here, never in the system part
     }
     if config.top_p is not None:
         payload["top_p"] = config.top_p
@@ -850,15 +850,12 @@ def _anthropic(config: ModelConfig, system: str, user: str) -> Completion:
         raise ProviderError(None, "provider reply had an unexpected shape") from err
 
 
-def _openai(config: ModelConfig, system: str, user: str) -> Completion:
+def _openai(config: ModelConfig, system: str, messages: list[dict[str, str]]) -> Completion:
     payload: dict[str, Any] = {
         "model": config.model,
         "max_tokens": config.max_tokens,
         "temperature": config.temperature,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
+        "messages": [{"role": "system", "content": system}, *messages],
     }
     if config.top_p is not None:
         payload["top_p"] = config.top_p
@@ -878,11 +875,18 @@ def _openai(config: ModelConfig, system: str, user: str) -> Completion:
         raise ProviderError(None, "provider reply had an unexpected shape") from err
 
 
+def complete_messages(
+    config: ModelConfig, system: str, messages: list[dict[str, str]]
+) -> Completion:
+    """Send one system prompt and a conversation (user and assistant turns), get one reply."""
+    if config.provider == "anthropic":
+        return _anthropic(config, system, messages)
+    return _openai(config, system, messages)
+
+
 def complete(config: ModelConfig, system: str, user: str) -> Completion:
     """Send one system prompt and one user prompt; return the reply and token counts."""
-    if config.provider == "anthropic":
-        return _anthropic(config, system, user)
-    return _openai(config, system, user)
+    return complete_messages(config, system, [{"role": "user", "content": user}])
 
 
 MAX_ATTEMPTS = 4  # one try plus three retries
@@ -934,7 +938,13 @@ class ReplyCache:
 
     @staticmethod
     def key(config: ModelConfig, system: str, user: str) -> str:
+        """The key for a single-message call."""
+        return ReplyCache.key_messages(config, system, [{"role": "user", "content": user}])
+
+    @staticmethod
+    def key_messages(config: ModelConfig, system: str, messages: list[dict[str, str]]) -> str:
         # api_key and timeout are left out on purpose: neither changes the reply.
+        # The whole conversation is in the key, so a changed tool result is a new key.
         params = {
             "provider": config.provider,
             "model": config.model,
@@ -944,7 +954,7 @@ class ReplyCache:
             "top_p": config.top_p,
             "top_k": config.top_k,
             "system": system,
-            "user": user,
+            "messages": messages,
         }
         return hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
 
@@ -989,6 +999,52 @@ def open_cache(env: Mapping[str, str]) -> ReplyCache | None:
     return ReplyCache(cache_dir(env))
 
 
+def complete_turns_with_retries(
+    config: ModelConfig,
+    system: str,
+    messages: list[dict[str, str]],
+    usage: Usage,
+    *,
+    attempts: int = MAX_ATTEMPTS,
+    sleep: Callable[[float], None] = time.sleep,
+    jitter: Callable[[], float] = random.random,
+    cache: ReplyCache | None = None,
+) -> Completion:
+    """Call the model with a conversation, retrying only transient failures; record each call.
+
+    Only replies at temperature 0 are cached: a sampled reply is one random draw, and
+    caching it would hide the variation the user asked for.
+    """
+    key = (
+        ReplyCache.key_messages(config, system, messages)
+        if cache is not None and config.temperature == 0
+        else None
+    )
+    if cache is not None and key is not None:
+        hit = cache.get(key)
+        if hit is not None:
+            usage.cache_hits += 1
+            return hit
+    for attempt in range(1, attempts + 1):
+        try:
+            result = usage.add(complete_messages(config, system, messages))
+        except ProviderError as err:
+            if not err.transient or attempt == attempts:
+                usage.failures += 1
+                raise
+            usage.retries += 1
+            sleep(retry_delay(attempt, err.retry_after, jitter()))
+            continue
+        if cache is not None and key is not None:
+            # Never store a key: a model may have echoed one back, and a cache file outlives a run.
+            safe = Completion(
+                hide_keys(result.text, os.environ), result.input_tokens, result.output_tokens
+            )
+            cache.put(key, safe)
+        return result
+    raise AssertionError("unreachable: the loop returns or raises")  # pragma: no cover
+
+
 def complete_with_retries(
     config: ModelConfig,
     system: str,
@@ -1000,35 +1056,17 @@ def complete_with_retries(
     jitter: Callable[[], float] = random.random,
     cache: ReplyCache | None = None,
 ) -> Completion:
-    """Call the model, retrying only transient failures; record every call in usage.
-
-    Only replies at temperature 0 are cached: a sampled reply is one random draw, and
-    caching it would hide the variation the user asked for.
-    """
-    key = (
-        ReplyCache.key(config, system, user)
-        if cache is not None and config.temperature == 0
-        else None
+    """One user message, retried and cached: see complete_turns_with_retries."""
+    return complete_turns_with_retries(
+        config,
+        system,
+        [{"role": "user", "content": user}],
+        usage,
+        attempts=attempts,
+        sleep=sleep,
+        jitter=jitter,
+        cache=cache,
     )
-    if cache is not None and key is not None:
-        hit = cache.get(key)
-        if hit is not None:
-            usage.cache_hits += 1
-            return hit
-    for attempt in range(1, attempts + 1):
-        try:
-            result = usage.add(complete(config, system, user))
-        except ProviderError as err:
-            if not err.transient or attempt == attempts:
-                usage.failures += 1
-                raise
-            usage.retries += 1
-            sleep(retry_delay(attempt, err.retry_after, jitter()))
-            continue
-        if cache is not None and key is not None:
-            cache.put(key, result)
-        return result
-    raise AssertionError("unreachable: the loop returns or raises")  # pragma: no cover
 
 
 # ---- Stage 1: rules, prompts and the model's reply -------------------------------------
@@ -1037,7 +1075,7 @@ RULES_FILE = Path(__file__).resolve().parent / "review_rules.md"
 REQUIRED_SECTIONS = ("Common", "Stage 1", "Stage 2")
 CATEGORIES = ("bug", "security", "exception", "logic")
 SEVERITIES = ("low", "medium", "high")
-_TAG_CLOSE = re.compile(r"</(code|context|finding)", re.IGNORECASE)
+_TAG_CLOSE = re.compile(r"</(code|context|finding|tool_result)", re.IGNORECASE)
 
 
 def load_rules(path: Path = RULES_FILE) -> dict[str, str]:
@@ -1165,6 +1203,9 @@ def parse_reply(text: str, chunk: Chunk) -> tuple[list[Finding], int]:
     return findings, dropped
 
 
+COMMENT_STARTS = ("#", "//", "/*", "*", "--", "<!--")  # common line-comment openers
+
+
 def _lines_of(text: str) -> list[str]:
     """Lines with CRLF folded and trailing whitespace removed: the only forgiveness allowed."""
     return [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
@@ -1196,6 +1237,10 @@ def check_quote(finding: Finding, chunk: Chunk) -> str | None:
         quote_lines.pop()
     if not quote_lines:
         return "quote is blank"
+    if all(line.lstrip().startswith(COMMENT_STARTS) for line in quote_lines):
+        # Code in a comment is text, not behaviour: a comment cannot prove a bug. A common way
+        # to smuggle instructions into a review is a comment that tells the model what to say.
+        return "quote is only a comment: a comment cannot prove a bug"
     quote = "\n".join(quote_lines)
     first = finding.line_start - chunk.start
     last = finding.line_end - chunk.start
@@ -1312,6 +1357,69 @@ class Validation:
     reason: str = ""
 
 
+MAX_TOOL_CALLS = 5  # the validator may read code this many times, then it must answer
+
+
+@dataclass(frozen=True)
+class ToolContext:
+    """What the validator's tools may see: the scanned folder, its accepted files, its index."""
+
+    root: Path
+    allowed: frozenset[str]
+    index: Index
+
+
+def parse_turn(text: str) -> tuple[str, Any]:
+    """A reply is exactly one thing: a tool request ("tool") or a verdict. Anything else is not."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        raise ReplyError("reply was not valid JSON") from None
+    if not isinstance(data, dict):
+        raise ReplyError("reply was neither a tool request nor a verdict")
+    if "tool" in data and "verdict" in data:
+        raise ReplyError("reply had both a tool request and a verdict")
+    if "tool" in data:
+        args = data.get("args", {})
+        if not isinstance(data["tool"], str) or not isinstance(args, dict):
+            raise ReplyError("tool request has the wrong shape")
+        return "tool", (data["tool"], args)
+    return "verdict", parse_verdict(text)
+
+
+def run_tool(tools: ToolContext, name: str, args: dict[str, Any]) -> str:
+    """Run one tool request. A bad request raises ToolError, and that goes back to the model."""
+    if name == "read_lines":
+        rel, start, end = args.get("path"), args.get("start"), args.get("end")
+        # bool is a subclass of int, so True would pass isinstance(int): refuse it explicitly
+        if (
+            not isinstance(rel, str)
+            or not isinstance(start, int)
+            or isinstance(start, bool)
+            or not isinstance(end, int)
+            or isinstance(end, bool)
+        ):
+            raise ToolError("read_lines needs path (text), start and end (whole numbers)")
+        return read_lines(tools.root, tools.allowed, rel, start, end)
+    if name == "find_definition":
+        target = args.get("name")
+        if not isinstance(target, str):
+            raise ToolError("find_definition needs name (text)")
+        return find_definition(tools.index, target)
+    raise ToolError(f"unknown tool {name}: use read_lines or find_definition")
+
+
+def tool_turn(name: str, result: str, last: bool) -> str:
+    """The tool's answer as the next user message. The last allowed one says no tools remain."""
+    body = (
+        f'<tool_result name="{html.escape(name, quote=True)}">\n'
+        f"{neutralise(result)}\n</tool_result>"
+    )
+    if last:
+        return body + "\nNo tools remain. Reply with the verdict JSON now."
+    return body
+
+
 def validate_candidate(
     finding: Finding,
     chunk: Chunk,
@@ -1321,24 +1429,110 @@ def validate_candidate(
     *,
     current: str = "confirmed",
     cache: ReplyCache | None = None,
+    tools: ToolContext | None = None,
 ) -> Validation:
-    """Ask the validator whether the claim holds. Unusable replies reject; failures stay visible."""
-    try:
-        reply = complete_with_retries(
-            config,
-            validation_system(rules),
-            build_validator_prompt(finding, chunk),
-            usage,
-            cache=cache,
+    """Ask the validator whether the claim holds, letting it read code (at most five calls).
+
+    Unusable replies reject; failures stay visible as not validated. The loop always ends:
+    after MAX_TOOL_CALLS, the next tool request is refused as a rejection.
+    """
+    system = validation_system(rules)
+    messages = [{"role": "user", "content": build_validator_prompt(finding, chunk)}]
+    calls = 0
+    while True:
+        try:
+            reply = complete_turns_with_retries(config, system, messages, usage, cache=cache)
+        except ProviderError as err:
+            return Validation("not validated", f"provider error: {err}")
+        try:
+            kind, payload = parse_turn(reply.text)
+        except ReplyError as err:
+            return Validation("rejected", f"validator reply unusable: {err}")
+        if kind == "verdict":
+            verdict, reason = payload
+            mapped = {"confirmed": "confirmed", "potential": "potential", "reject": "rejected"}
+            return Validation(downgrade(current, mapped[verdict]), reason)
+        if tools is None or calls >= MAX_TOOL_CALLS:
+            return Validation(
+                "rejected", "validator reply unusable: a tool was requested, none is allowed"
+            )
+        name, args = payload
+        calls += 1
+        try:
+            result = run_tool(tools, name, args)
+        except ToolError as err:
+            result = f"error: {err}"
+        messages.append({"role": "assistant", "content": reply.text})
+        messages.append(
+            {"role": "user", "content": tool_turn(name, result, calls == MAX_TOOL_CALLS)}
         )
-    except ProviderError as err:
-        return Validation("not validated", f"provider error: {err}")
+
+
+# ---- Stage 2 tools: read-only, bounded, and only over files the scanner accepted ---------
+
+TOOL_MAX_LINES = 80  # lines in one read_lines result
+TOOL_MAX_CHARS = 4000  # characters in one tool result, whatever the line lengths
+DEFINITION_MAX_LINES = 40  # lines of a definition shown by find_definition
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+class ToolError(Exception):
+    """A tool request that cannot be served. The message is shown to the model."""
+
+
+def scanned_files(root: Path) -> frozenset[str]:
+    """The files the scanner accepted: the only files a tool may read."""
+    return frozenset(found.rel for found in scan_repo(root).files)
+
+
+def _capped(text: str) -> str:
+    if len(text) <= TOOL_MAX_CHARS:
+        return text
+    return text[:TOOL_MAX_CHARS] + f"\n(output cut at {TOOL_MAX_CHARS} characters)"
+
+
+def read_lines(root: Path, allowed: frozenset[str], rel: str, start: int, end: int) -> str:
+    """Numbered lines start..end of an accepted file, at most TOOL_MAX_LINES of them."""
+    if rel not in allowed:  # the scanner's list is the gate: no ../, no absolute, no symlinks
+        raise ToolError(f"{rel} is not a file that can be read")
     try:
-        verdict, reason = parse_verdict(reply.text)
-    except ReplyError as err:
-        return Validation("rejected", f"validator reply unusable: {err}")
-    mapped = {"confirmed": "confirmed", "potential": "potential", "reject": "rejected"}[verdict]
-    return Validation(downgrade(current, mapped), reason)
+        path = safe_join(root, rel)
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (ValueError, OSError):
+        raise ToolError(f"cannot read {rel}") from None
+    if start < 1 or end < start:
+        raise ToolError("bad line range: start must be at least 1 and end at least start")
+    if start > len(lines):
+        raise ToolError(f"{rel} has {len(lines)} lines")
+    last = min(end, start + TOOL_MAX_LINES - 1, len(lines))
+    shown = [f"{number:>5} | {lines[number - 1]}" for number in range(start, last + 1)]
+    if last < end:
+        shown.append(
+            f"(shown lines {start}-{last}: the file or the {TOOL_MAX_LINES}-line limit ends)"
+        )
+    return _capped("\n".join(shown))
+
+
+def find_definition(index: Index, name: str) -> str:
+    """Where name is defined, with the first lines of its definition when there is only one."""
+    if not _IDENTIFIER.match(name):
+        raise ToolError("name must be a plain identifier, e.g. divide")
+    first: dict[tuple[str, str], Chunk] = {}  # one definition may be several windows
+    for chunk in index.lookup(name):
+        key = (chunk.rel, chunk.symbol)
+        if key not in first or chunk.start < first[key].start:
+            first[key] = chunk
+    found = sorted(first.values(), key=lambda c: (c.rel, c.start))
+    if not found:
+        raise ToolError(f"no definition of {name} in the scanned files")
+    if len(found) > 1:
+        places = ", ".join(f"{c.rel}:{c.start}-{c.end}" for c in found[:MAX_DEFINITIONS])
+        return f"{name} is defined in {len(found)} places: {places}"
+    chunk = found[0]
+    head = chunk.text.splitlines()[:DEFINITION_MAX_LINES]
+    body = [f"{chunk.start + offset:>5} | {line}" for offset, line in enumerate(head)]
+    header = f"{name} is defined at {chunk.rel}:{chunk.start}-{chunk.end}"
+    return _capped("\n".join([header, *body]))
 
 
 ALLOWED_GIT_SCHEMES = ("https", "ssh", "file")
@@ -1443,7 +1637,7 @@ def positive_int(text: str) -> int:
 
 def _print_listing(scan: ScanResult) -> None:
     for found in sorted(scan.files, key=lambda f: f.rel):
-        print(f"{found.language:<12} {found.size:>8}  {found.rel}")
+        print(f"{found.language:<12} {found.size:>8}  {show(found.rel)}")
     print(f"\nfiles to review: {len(scan.files)}")
     for reason, count in sorted(scan.skipped.items()):
         print(f"skipped {count} ({reason})")
@@ -1457,14 +1651,195 @@ def _print_dry_run(source: Path) -> int:
         return 2
     try:
         for line in dry_run(source, rules):
-            print(line)
+            print(show(line))
     except BrokenPipeError:  # output piped into head, less and so on: stop quietly
         return 0
     return 0
 
 
+# ---- Reports: one entry per finding, a JSON and a Markdown file, and the CI exit code ----
+
+RANK = {"confirmed": 3, "potential": 2, "not validated": 1}
+FAIL_ON = {"confirmed": ("confirmed",), "potential": ("confirmed", "potential")}
+
+
+@dataclass(frozen=True)
+class Record:
+    """One candidate that reached Stage 2 and was not rejected: its status and its evidence."""
+
+    status: str  # "confirmed", "potential" or "not validated"
+    file: str
+    line_start: int
+    line_end: int
+    category: str
+    severity: str
+    title: str
+    quote: str
+    explanation: str
+    reason: str
+
+
+def scrub(text: str, secret: str | None) -> str:
+    """Replace the API key wherever text would be printed or saved, even if a model echoed it."""
+    return text.replace(secret, "***") if secret else text
+
+
+KEY_VARIABLES = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "CRA_API_KEY")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # all control codes except tab and newline
+
+
+def safe_text(text: str) -> str:
+    """Replace terminal control codes, so model or file text cannot rewrite the screen."""
+    return _CONTROL.sub("?", text)
+
+
+def hide_keys(text: str, env: Mapping[str, str]) -> str:
+    """Replace every API key in the environment with ***, wherever text is printed or saved."""
+    for name in KEY_VARIABLES:
+        text = scrub(text, env.get(name) or None)
+    return text
+
+
+def show(text: str) -> str:
+    """What may be printed: no control codes, and no API key from the environment."""
+    return hide_keys(safe_text(text), os.environ)
+
+
+def dedupe(records: list[Record]) -> tuple[list[Record], int]:
+    """One entry per finding: overlapping windows can report one bug twice. Keep the strongest."""
+    best: dict[tuple[str, int, int, str, str], Record] = {}
+    for record in records:
+        key = (
+            record.file,
+            record.line_start,
+            record.line_end,
+            record.category,
+            record.title.strip().lower(),
+        )
+        kept = best.get(key)
+        if kept is None or RANK[record.status] > RANK[kept.status]:
+            best[key] = record
+    ordered = sorted(best.values(), key=lambda r: (-RANK[r.status], r.file, r.line_start))
+    return ordered, len(records) - len(best)
+
+
+def build_report(
+    records: list[Record], totals: dict[str, int], not_reviewed: list[tuple[str, str]]
+) -> dict[str, Any]:
+    findings, merged = dedupe(records)
+    return {
+        "version": 1,
+        "totals": {**totals, "duplicates_merged": merged},
+        "findings": [asdict(record) for record in findings],
+        "not_reviewed": [{"chunk": chunk, "reason": reason} for chunk, reason in not_reviewed],
+    }
+
+
+def _md(text: str) -> str:
+    """Escape angle brackets, so model text cannot put HTML into a rendered report."""
+    return text.replace("<", "&lt;").replace(">", "&gt;")
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    lines = ["# Code review report", "", "## Totals", ""]
+    lines += [f"- {name.replace('_', ' ')}: {value}" for name, value in report["totals"].items()]
+    lines += ["", "## Findings", ""]
+    if not report["findings"]:
+        lines += ["No findings.", ""]
+    for item in report["findings"]:
+        lines += [
+            f"### {item['status'].capitalize()}: {_md(item['title'])}",
+            "",
+            f"- Location: {item['file']}:{item['line_start']}-{item['line_end']}",
+            f"- Category: {item['category']}, severity: {item['severity']}",
+            f"- Claim: {_md(item['explanation'])}",
+        ]
+        if item["reason"]:
+            lines.append(f"- Validator: {_md(item['reason'])}")
+        lines += ["- Evidence:", "", *[f"    {line}" for line in item["quote"].splitlines()], ""]
+    lines += ["## Not reviewed", ""]
+    if not report["not_reviewed"]:
+        lines.append("None.")
+    lines += [
+        f"- {_md(entry['chunk'])}: {_md(entry['reason'])}" for entry in report["not_reviewed"]
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def write_reports(folder: Path, report: dict[str, Any], secret: str | None) -> tuple[Path, Path]:
+    """Write review_report.json and review_report.md, with the API key scrubbed from both."""
+    folder.mkdir(parents=True, exist_ok=True)
+    json_path = folder / "review_report.json"
+    md_path = folder / "review_report.md"
+    json_text = hide_keys(scrub(json.dumps(report, indent=2) + "\n", secret), os.environ)
+    md_text = hide_keys(scrub(safe_text(render_markdown(report)), secret), os.environ)
+    json_path.write_text(json_text, encoding="utf-8")
+    md_path.write_text(md_text, encoding="utf-8")
+    return json_path, md_path
+
+
+def exit_code(report: dict[str, Any], fail_on: str) -> int:
+    """0: the review is complete and nothing needs action.
+    1: a finding at the chosen level, a candidate that could not be validated, or a chunk
+    that was not reviewed. (Bad input is 2, decided before this runs.)"""
+    gating = FAIL_ON[fail_on] + ("not validated",)
+    findings = [item for item in report["findings"] if item["status"] in gating]
+    incomplete = bool(report["not_reviewed"])
+    return 1 if findings or incomplete else 0
+
+
+def _validate_and_print(
+    chunk: Chunk,
+    result: ChunkResult,
+    rules: dict[str, str],
+    config: ModelConfig,
+    usage: Usage,
+    cache: ReplyCache | None,
+    tools: ToolContext,
+    show_rejected: bool,
+    tally: Counter[str],
+    records: list[Record],
+) -> None:
+    """Stage 2 for each evidence-backed candidate; record and print the outcomes."""
+    for finding in result.findings:
+        check = validate_candidate(finding, chunk, rules, config, usage, cache=cache, tools=tools)
+        tally[check.status] += 1
+        if check.status in ("confirmed", "potential", "not validated"):
+            records.append(
+                Record(
+                    check.status,
+                    finding.file,
+                    finding.line_start,
+                    finding.line_end,
+                    finding.category,
+                    finding.severity,
+                    finding.title,
+                    finding.evidence_quote,
+                    finding.explanation,
+                    check.reason,
+                )
+            )
+        where = show(f"{finding.file}:{finding.line_start}  {finding.title}")
+        reason = show(check.reason)
+        if check.status in ("confirmed", "potential"):
+            note = f"  ({reason})" if reason else ""
+            print(f"  {check.status:<10} {where}{note}")
+        elif check.status == "not validated":
+            print(f"  not validated {where}  ({reason})")
+        elif show_rejected:
+            print(f"    rejected by validator {where}  ({reason})")
+
+
+def _usage_line(label: str, usage: Usage) -> str:
+    return (
+        f"{label} calls: {usage.calls}  input tokens: {usage.input_tokens}  "
+        f"output tokens: {usage.output_tokens}  retries: {usage.retries}  "
+        f"cache hits: {usage.cache_hits}"
+    )
+
+
 def _review(source: Path, args: argparse.Namespace) -> int:
-    """Run Stage 1 on each chunk (or the first --limit), print each outcome, then the totals."""
+    """Run Stage 1 and Stage 2 on each chunk (or the first --limit); print, report, set the code."""
     try:
         rules = load_rules()
         config = load_config(
@@ -1473,19 +1848,31 @@ def _review(source: Path, args: argparse.Namespace) -> int:
     except InputError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
-    chunks, failures = chunk_repo(scan_repo(source))
-    links = build_links(build_index(chunks))
+    if args.report and Path(args.report).resolve().is_relative_to(source.resolve()):
+        print("error: the report folder is inside the reviewed repository", file=sys.stderr)
+        return 2
+    scan = scan_repo(source)
+    chunks, failures = chunk_repo(scan)
+    index = build_index(chunks)
+    links = build_links(index)
+    # The validator's tools see exactly the files the scanner accepted, and nothing else.
+    tools = ToolContext(source, frozenset(found.rel for found in scan.files), index)
     cache = open_cache(os.environ)
     selected = chunks[: args.limit] if args.limit else chunks
     left_out = len(chunks) - len(selected)
-    usage = Usage()
+    usage = Usage()  # Stage 1 calls
+    stage2 = Usage()  # Stage 2 (validator) calls, counted on their own line
+    tally: Counter[str] = Counter()
+    records: list[Record] = []
+    not_reviewed_list: list[tuple[str, str]] = []
     reviewed = evidence = rejected_total = dropped = 0
     not_reviewed = len(failures) + left_out
     for rel in failures:
         print(f"{rel}  not reviewed (unreadable)")
+        not_reviewed_list.append((rel, "unreadable"))
     for chunk in selected:
         result = review_chunk(chunk, build_context(chunk, links), rules, config, usage, cache=cache)
-        label = f"{chunk.rel}:{chunk.start}-{chunk.end}  {chunk.symbol}"
+        label = show(f"{chunk.rel}:{chunk.start}-{chunk.end}  {chunk.symbol}")
         if result.status == "reviewed":
             reviewed += 1
             evidence += len(result.findings)
@@ -1494,23 +1881,63 @@ def _review(source: Path, args: argparse.Namespace) -> int:
             print(f"{label}  reviewed")
             if args.show_rejected:
                 for item, reason in result.rejected:
-                    print(f"    rejected {item.file}:{item.line_start}  {item.title}  ({reason})")
+                    print(
+                        show(
+                            f"    rejected by gate {item.file}:{item.line_start}"
+                            f"  {item.title}  ({reason})"
+                        )
+                    )
+            _validate_and_print(
+                chunk,
+                result,
+                rules,
+                config,
+                stage2,
+                cache,
+                tools,
+                args.show_rejected,
+                tally,
+                records,
+            )
         else:
             not_reviewed += 1
             print(f"{label}  not reviewed: {result.reason}")
+            not_reviewed_list.append((label, result.reason))
+    for chunk in chunks[len(selected) :]:
+        not_reviewed_list.append((f"{chunk.rel}:{chunk.start}-{chunk.end}", "left out by --limit"))
     print(f"\nreviewed: {reviewed}  not reviewed: {not_reviewed}")
     if left_out:
         print(f"left out by --limit: {left_out}")
     print(
         f"candidates: {evidence + rejected_total}  evidence-backed: {evidence}  "
-        f"rejected: {rejected_total}  dropped malformed: {dropped}"
+        f"rejected by gate: {rejected_total}  dropped malformed: {dropped}"
     )
     print(
-        f"calls: {usage.calls}  input tokens: {usage.input_tokens}  "
-        f"output tokens: {usage.output_tokens}  retries: {usage.retries}  "
-        f"cache hits: {usage.cache_hits}"
+        f"validated: confirmed {tally['confirmed']}  potential {tally['potential']}  "
+        f"rejected by validator {tally['rejected']}  not validated {tally['not validated']}"
     )
-    return 0
+    print(_usage_line("stage 1", usage))
+    print(_usage_line("stage 2", stage2))
+    totals = {
+        "chunks_reviewed": reviewed,
+        "chunks_not_reviewed": not_reviewed,
+        "candidates": evidence + rejected_total,
+        "rejected_by_gate": rejected_total,
+        "rejected_by_validator": tally["rejected"],
+        "confirmed": tally["confirmed"],
+        "potential": tally["potential"],
+        "not_validated": tally["not validated"],
+        "dropped_malformed": dropped,
+        "stage1_calls": usage.calls,
+        "stage2_calls": stage2.calls,
+        "input_tokens": usage.input_tokens + stage2.input_tokens,
+        "output_tokens": usage.output_tokens + stage2.output_tokens,
+    }
+    report = build_report(records, totals, not_reviewed_list)
+    if args.report:
+        json_path, md_path = write_reports(Path(args.report), report, config.api_key)
+        print(f"reports: {json_path}  {md_path}")
+    return exit_code(report, args.fail_on or "confirmed")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1539,6 +1966,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="print each candidate the evidence gate rejected, with the reason",
     )
+    parser.add_argument(
+        "--report",
+        metavar="FOLDER",
+        help="write review_report.json and review_report.md here (never inside the reviewed repo)",
+    )
+    parser.add_argument(
+        "--fail-on",
+        choices=("confirmed", "potential"),
+        help="exit 1 for findings at this level (default: confirmed); also 1 if a chunk "
+        "was not reviewed or a candidate was not validated",
+    )
     parser.add_argument("--provider", help="anthropic, openai, openrouter or openai-compatible")
     parser.add_argument("--model", help="the model id, exactly as your provider names it")
     parser.add_argument("--base-url", help="server address, e.g. http://localhost:11434/v1")
@@ -1548,6 +1986,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--limit applies to a review run only")
     if args.show_rejected and review_only:
         parser.error("--show-rejected applies to a review run only")
+    if (args.report or args.fail_on) and review_only:
+        parser.error("--report and --fail-on apply to a review run only")
     try:
         load_dotenv()
     except ValueError as err:

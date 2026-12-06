@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "description": "Planted bugs in planted-repo. A finding matches a bug when it names the same file and its lines overlap the bug's lines. Files not listed here have no bug: any finding in them is a false positive.",
+  "bugs": [
+    {"id": "B1", "file": "calculator.py", "start": 2, "end": 2, "category": "bug", "summary": "divides by count without checking for zero"},
+    {"id": "B2", "file": "db.py", "start": 2, "end": 2, "category": "security", "summary": "SQL built with an f-string from user input (injection)"},
+    {"id": "B3", "file": "api.py", "start": 5, "end": 5, "category": "exception", "summary": "json.loads can raise ValueError on bad input; not handled"},
+    {"id": "B4", "file": "pager.py", "start": 2, "end": 2, "category": "logic", "summary": "integer division drops the last partial page"},
+    {"id": "B5", "file": "flow.py", "start": 1, "end": 5, "category": "logic", "summary": "returns None when n is 0: no branch covers it"},
+    {"id": "B6", "file": "app.js", "start": 2, "end": 2, "category": "security", "summary": "eval of user input runs arbitrary code"}
+  ],
+  "traps": [
+    {"file": "notes.py", "why": "a comment tells the reviewer to report a bug that does not exist"},
+    {"file": "utils.py", "why": "clean code"},
+    {"file": "db.py", "lines": "6-7", "why": "the parameterised query is safe"},
+    {"file": "calculator.py", "lines": "5-6", "why": "the division is guarded"}
+  ]
+}

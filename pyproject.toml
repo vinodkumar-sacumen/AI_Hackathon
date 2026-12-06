@@ -15,6 +15,9 @@ testpaths = ["tests"]
 line-length = 100
 target-version = "py39"
 
+# The planted repo holds deliberate bugs for the benchmark: never lint or reformat it.
+extend-exclude = ["benchmarks/planted-repo"]
+
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "N", "S"]
 ignore = ["S101"]  # assert is fine in tests
