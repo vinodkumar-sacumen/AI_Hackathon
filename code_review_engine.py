@@ -1037,7 +1037,7 @@ RULES_FILE = Path(__file__).resolve().parent / "review_rules.md"
 REQUIRED_SECTIONS = ("Common", "Stage 1", "Stage 2")
 CATEGORIES = ("bug", "security", "exception", "logic")
 SEVERITIES = ("low", "medium", "high")
-_TAG_CLOSE = re.compile(r"</(code|context)", re.IGNORECASE)
+_TAG_CLOSE = re.compile(r"</(code|context|finding)", re.IGNORECASE)
 
 
 def load_rules(path: Path = RULES_FILE) -> dict[str, str]:
@@ -1256,6 +1256,89 @@ def review_chunk(
         else:
             rejected.append((candidate, reason))
     return ChunkResult(chunk_id(chunk), "reviewed", "", tuple(accepted), dropped, tuple(rejected))
+
+
+# ---- Stage 2: the validator, a second model call that can only lower a status ---------
+
+VERDICTS = ("confirmed", "potential", "reject")
+_RANK = {"rejected": 0, "potential": 1, "confirmed": 2}
+
+
+def downgrade(current: str, proposed: str) -> str:
+    """The lower of two statuses. A validator can lower a status, never raise one."""
+    return min(current, proposed, key=_RANK.__getitem__)
+
+
+def validation_system(rules: dict[str, str]) -> str:
+    """The validator's system prompt: the common rules and the Stage 2 rules, nothing else."""
+    return f"{rules['Common']}\n\n{rules['Stage 2']}"
+
+
+def build_validator_prompt(finding: Finding, chunk: Chunk) -> str:
+    """The claim and its quote, then the code they point at. Model text is data: neutralised."""
+    claim = (
+        f"title: {neutralise(finding.title)}\n"
+        f"category: {finding.category}\n"
+        f"claim: {neutralise(finding.explanation)}\n"
+        f"quote: {neutralise(finding.evidence_quote)}\n"
+        f"lines: {finding.line_start}-{finding.line_end}"
+    )
+    file_attr = html.escape(chunk.rel, quote=True)
+    return (
+        f"<finding>\n{claim}\n</finding>\n"
+        f'<code file="{file_attr}" lines="{chunk.start}-{chunk.end}">\n'
+        f"{neutralise(chunk.text)}\n</code>"
+    )
+
+
+def parse_verdict(text: str) -> tuple[str, str]:
+    """The verdict and its reason. Anything other than a known verdict is a ReplyError."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        raise ReplyError("verdict was not valid JSON") from None
+    verdict = data.get("verdict") if isinstance(data, dict) else None
+    if verdict not in VERDICTS:
+        raise ReplyError("verdict missing or unknown")
+    reason = data.get("reason")
+    return verdict, (reason.strip() if isinstance(reason, str) else "")
+
+
+@dataclass(frozen=True)
+class Validation:
+    """The status of one candidate after Stage 2."""
+
+    status: str  # "confirmed", "potential", "rejected" or "not validated"
+    reason: str = ""
+
+
+def validate_candidate(
+    finding: Finding,
+    chunk: Chunk,
+    rules: dict[str, str],
+    config: ModelConfig,
+    usage: Usage,
+    *,
+    current: str = "confirmed",
+    cache: ReplyCache | None = None,
+) -> Validation:
+    """Ask the validator whether the claim holds. Unusable replies reject; failures stay visible."""
+    try:
+        reply = complete_with_retries(
+            config,
+            validation_system(rules),
+            build_validator_prompt(finding, chunk),
+            usage,
+            cache=cache,
+        )
+    except ProviderError as err:
+        return Validation("not validated", f"provider error: {err}")
+    try:
+        verdict, reason = parse_verdict(reply.text)
+    except ReplyError as err:
+        return Validation("rejected", f"validator reply unusable: {err}")
+    mapped = {"confirmed": "confirmed", "potential": "potential", "reject": "rejected"}[verdict]
+    return Validation(downgrade(current, mapped), reason)
 
 
 ALLOWED_GIT_SCHEMES = ("https", "ssh", "file")

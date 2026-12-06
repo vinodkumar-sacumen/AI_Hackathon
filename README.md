@@ -175,7 +175,7 @@ requires. The sections, in order:
 ## Checks
 
 ```bash
-pytest -q                               # 185 tests; no network, no API key (a local stub stands in for the model)
+pytest -q                               # 199 tests; no network, no API key (a local stub stands in for the model)
 ruff check . && ruff format --check .
 mypy code_review_engine.py
 ```
@@ -200,7 +200,8 @@ formats against a stub server.
 | 3 Review | Stage 1 rules file, prompts, strict JSON parsing, per-chunk status | done (7a) |
 | 3 Review | Stage 1 command: `--provider`, `--model`, `--base-url`, `--limit`, review run | done (7b) |
 | 3 Review | evidence gate: quote must match its claimed lines, `--show-rejected` | done (8) |
-| 3 Review | Stage 2 validation (second model check), status rules | next |
+| 3 Review | Stage 2 validator: verdict parsing, status rules (downgrade only) | done (9a) |
+| 3 Review | Stage 2 wiring into the review run, validated totals, `--show-rejected` | next (9b) |
 | 3 Review | agent tools loop (read-only, 5-call cap) | planned |
 | 4 Reports | de-duplication, Markdown and JSON reports, CI exit codes | planned |
 | 4 Reports | prompt-injection defences, API-key leak checks | planned |
